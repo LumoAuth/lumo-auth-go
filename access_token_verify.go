@@ -163,6 +163,19 @@ const (
 	// with use_dpop_nonce and the expected value in DPoP-Nonce (RFC 9449
 	// §9); RequireAccessToken does this.
 	TokenRejectedDPoPNonce = "dpop_nonce"
+	// TokenRejectedState: a verified authorization response whose state is
+	// not the one that the sign-in sent (VerifyAuthorizationResponse).
+	TokenRejectedState = "state_mismatch"
+	// TokenRejectedNotJIT: a verified token that is not a LumoAuth JIT
+	// approval (jit is not true, or it names no agent or no approved
+	// authorization details).
+	TokenRejectedNotJIT = "not_jit"
+	// TokenRejectedJITNotForCaller: a JIT token issued to another caller
+	// (another person, or another agent).
+	TokenRejectedJITNotForCaller = "jit_token_not_for_caller"
+	// TokenRejectedJITInsufficient: a valid JIT token that does not approve
+	// what the call needs (JitTokenVerifyOptions.RequiredDetails).
+	TokenRejectedJITInsufficient = "insufficient_authorization_details"
 )
 
 // RejectionReason returns the TokenRejected* reason carried by err, or ""
@@ -792,6 +805,7 @@ type AccessTokenKeyCache struct {
 	mu        sync.Mutex
 	keys      *JWKS
 	expiresAt time.Time
+	fetchedAt time.Time
 }
 
 // NewAccessTokenKeyCache builds a cache for one issuer. A ttl of 0 means
@@ -840,9 +854,24 @@ func (c *AccessTokenKeyCache) Get(ctx context.Context) (*JWKS, error) {
 
 	c.mu.Lock()
 	c.keys = keys
-	c.expiresAt = time.Now().Add(c.ttl)
+	c.fetchedAt = time.Now()
+	c.expiresAt = c.fetchedAt.Add(c.ttl)
 	c.mu.Unlock()
 	return keys, nil
+}
+
+// refetchUnlessRecent fetches the key set again, unless the last fetch is
+// less than minAge old: then it returns the cached set.
+func (c *AccessTokenKeyCache) refetchUnlessRecent(ctx context.Context, minAge time.Duration) (*JWKS, error) {
+	c.mu.Lock()
+	if c.keys != nil && time.Since(c.fetchedAt) < minAge {
+		keys := c.keys
+		c.mu.Unlock()
+		return keys, nil
+	}
+	c.mu.Unlock()
+	c.Invalidate()
+	return c.Get(ctx)
 }
 
 // Invalidate drops the cached keys, forcing the next Get to refetch.

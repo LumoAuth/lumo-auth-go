@@ -470,6 +470,7 @@ func TestWebAuthRefreshSession(t *testing.T) {
 	session.Values[sessionKeyTokens] = mustEncode(SessionTokens{
 		AccessToken:  "access-token",
 		RefreshToken: "refresh-token",
+		IDToken:      "id-token",
 		ExpiresAt:    time.Now().Add(-time.Minute),
 	})
 	expiredRec := httptest.NewRecorder()
@@ -509,6 +510,11 @@ func TestWebAuthRefreshSession(t *testing.T) {
 	}
 	if tokens.RefreshToken != "refresh-token" {
 		t.Errorf("RefreshToken = %q — a non-rotated refresh token must be kept", tokens.RefreshToken)
+	}
+	// LumoAuth sends no ID token on a refresh; the earlier one is kept, so
+	// that /auth/logout can still send it as id_token_hint.
+	if tokens.IDToken != "id-token" {
+		t.Errorf("IDToken = %q — the ID token must be kept when the refresh answer has none", tokens.IDToken)
 	}
 }
 

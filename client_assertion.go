@@ -178,12 +178,12 @@ func (s *ClientAssertionSigner) Assertion(clientID, audience string) (string, er
 	if clientID == "" || audience == "" {
 		return "", NewValidationError("clientID and audience are required for a client assertion")
 	}
-	jti := make([]byte, 24)
-	if _, err := rand.Read(jti); err != nil {
-		return "", newError(ErrLumoAuth, CodeError, "could not create a jti: "+err.Error())
+	jti, err := newJTI()
+	if err != nil {
+		return "", err
 	}
 	now := s.now().Unix()
-	header := map[string]any{"alg": s.alg, "typ": ClientAssertionTyp}
+	header := map[string]any{"typ": ClientAssertionTyp}
 	if s.keyID != "" {
 		header["kid"] = s.keyID
 	}
@@ -193,15 +193,35 @@ func (s *ClientAssertionSigner) Assertion(clientID, audience string) (string, er
 		"aud": audience,
 		"iat": now,
 		"exp": now + int64(s.lifetime/time.Second),
-		"jti": b64url(jti),
+		"jti": jti,
 	}
-	headerJSON, err := json.Marshal(header)
+	return s.signCompact(header, claims)
+}
+
+// newJTI returns 24 random bytes as base64url: the jti of a single-use JWT.
+func newJTI() (string, error) {
+	jti := make([]byte, 24)
+	if _, err := rand.Read(jti); err != nil {
+		return "", newError(ErrLumoAuth, CodeError, "could not create a jti: "+err.Error())
+	}
+	return b64url(jti), nil
+}
+
+// signCompact signs a compact JWS with the signer's key. The header gets the
+// signer's alg; the caller sets typ, kid and every claim.
+func (s *ClientAssertionSigner) signCompact(header, claims map[string]any) (string, error) {
+	full := make(map[string]any, len(header)+1)
+	for k, v := range header {
+		full[k] = v
+	}
+	full["alg"] = s.alg
+	headerJSON, err := json.Marshal(full)
 	if err != nil {
-		return "", newError(ErrLumoAuth, CodeError, "could not encode the assertion header: "+err.Error())
+		return "", newError(ErrLumoAuth, CodeError, "could not encode the JWT header: "+err.Error())
 	}
 	claimsJSON, err := json.Marshal(claims)
 	if err != nil {
-		return "", newError(ErrLumoAuth, CodeError, "could not encode the assertion claims: "+err.Error())
+		return "", newError(ErrLumoAuth, CodeError, "could not encode the JWT claims: "+err.Error())
 	}
 	signingInput := b64url(headerJSON) + "." + b64url(claimsJSON)
 	signature, err := s.sign([]byte(signingInput))
@@ -209,6 +229,18 @@ func (s *ClientAssertionSigner) Assertion(clientID, audience string) (string, er
 		return "", err
 	}
 	return signingInput + "." + b64url(signature), nil
+}
+
+// lifetimeSeconds is the signer's configured lifetime in whole seconds.
+func (s *ClientAssertionSigner) lifetimeSeconds() int64 { return int64(s.lifetime / time.Second) }
+
+// requestObjectAlgorithms are the JWS algorithms that LumoAuth accepts for
+// request objects (request_object_signing_alg_values_supported) and for the
+// attestation PoP: the RSA and EC families, no EdDSA.
+var requestObjectAlgorithms = map[string]bool{
+	"RS256": true, "RS384": true, "RS512": true,
+	"PS256": true, "PS384": true, "PS512": true,
+	"ES256": true, "ES384": true, "ES512": true,
 }
 
 // PublicJWK is the public key with kid (when set), alg and use "sig".

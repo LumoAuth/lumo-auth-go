@@ -26,20 +26,10 @@ type AgentsResource struct {
 //	if !decision.Allowed {
 //	    return fmt.Errorf("refused: %s", decision.Reason)
 //	}
+//
+// To send the traceparent of your trace, use AskWithOptions.
 func (r *AgentsResource) Ask(ctx context.Context, action string, actionContext map[string]any) (*AgentAskResult, error) {
-	if action == "" {
-		return nil, NewValidationError("an action is required")
-	}
-	body := map[string]any{"action": action}
-	if context := copyStringMap(actionContext); context != nil {
-		body["context"] = context
-	}
-
-	var result AgentAskResult
-	if err := r.http.call(ctx, RouteAgentsAsk, nil, &request{JSON: body}, &result); err != nil {
-		return nil, err
-	}
-	return &result, nil
+	return r.AskWithOptions(ctx, action, actionContext, AskOptions{})
 }
 
 // ReportUsage reports the model tokens and cost that the agent used.

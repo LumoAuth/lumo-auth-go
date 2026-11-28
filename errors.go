@@ -10,8 +10,8 @@ import (
 //
 //	BaseError                      (embedded in every SDK error)
 //	├── APIError                   (any non-2xx HTTP response)
-//	│   ├── 401  AUTHENTICATION_ERROR
-//	│   ├── 403  PERMISSION_DENIED
+//	│   ├── 401  AUTHENTICATION_ERROR (and invalid_client at any status)
+//	│   ├── 403  PERMISSION_DENIED    (and unauthorized_client, access_denied)
 //	│   ├── 404  NOT_FOUND
 //	│   └── 429  RATE_LIMITED
 //	│       └── BudgetError        (body code budget_exceeded: agent budget spent)
@@ -24,7 +24,11 @@ import (
 // A server answer whose body code is budget_exceeded (429, a spent agent
 // budget) is an *APIError that matches ErrRateLimited, as every 429 does,
 // and also ErrBudgetExceeded: it wraps a *BudgetError, which errors.As
-// finds. Code that caught the rate limit keeps working.
+// finds. Code that caught the rate limit keeps working. The OAuth codes
+// invalid_client (ErrAuthentication), unauthorized_client and
+// access_denied (ErrPermissionDenied) match their sentinel at any status,
+// except in PollDeviceToken and PollBackchannelToken, where access_denied
+// is an *ApprovalError (ErrApprovalDenied).
 //
 // Errors are matched with the standard library rather than by type switch:
 //
@@ -61,9 +65,11 @@ var (
 	ErrLumoAuth = errors.New("lumoauth error")
 	// ErrAPI matches any non-2xx HTTP response, including the four below.
 	ErrAPI = errors.New("lumoauth: API error")
-	// ErrAuthentication matches HTTP 401 responses.
+	// ErrAuthentication matches HTTP 401 responses, and an OAuth endpoint's
+	// invalid_client answer at any status.
 	ErrAuthentication = errors.New("lumoauth: authentication failed")
-	// ErrPermissionDenied matches HTTP 403 responses.
+	// ErrPermissionDenied matches HTTP 403 responses, and an OAuth
+	// endpoint's unauthorized_client or access_denied answer at any status.
 	ErrPermissionDenied = errors.New("lumoauth: permission denied")
 	// ErrNotFound matches HTTP 404 responses.
 	ErrNotFound = errors.New("lumoauth: not found")
@@ -343,14 +349,34 @@ func newBudgetExceeded(budget *AgentBudget) *BudgetError {
 }
 
 // Body codes that select a more specific error than the HTTP status does
-// (sdk-contract/errors.json, body_code_map).
-const bodyCodeBudgetExceeded = "budget_exceeded"
+// (sdk-contract/errors.json, body_code_map). The class must not change
+// with the status: OAuth endpoints answer invalid_client with 401 (400 on
+// earlier servers), and unauthorized_client and access_denied with 400
+// (403 on earlier servers), as RFC 6749 §5.2 says.
+const (
+	bodyCodeBudgetExceeded     = "budget_exceeded"
+	bodyCodeInvalidClient      = "invalid_client"
+	bodyCodeUnauthorizedClient = "unauthorized_client"
+	bodyCodeAccessDenied       = "access_denied"
+)
 
-// withBodyCodeError attaches the error that the response's body code names.
-// A budget_exceeded answer gets a *BudgetError as its cause, so the error
-// matches ErrBudgetExceeded as well as the sentinel of its status, and the
-// returned value stays the *APIError that v1.7.0 returned.
+// bodyCodeSentinels gives the sentinel of each body code of body_code_map.
+var bodyCodeSentinels = map[string]error{
+	bodyCodeBudgetExceeded:     ErrRateLimited,
+	bodyCodeInvalidClient:      ErrAuthentication,
+	bodyCodeUnauthorizedClient: ErrPermissionDenied,
+	bodyCodeAccessDenied:       ErrPermissionDenied,
+}
+
+// withBodyCodeError applies body_code_map: the error then matches the
+// sentinel of the body code's class at any status (StatusCode and Code stay
+// what the server sent). A budget_exceeded answer also gets a *BudgetError
+// as its cause, so it matches ErrBudgetExceeded as well as ErrRateLimited;
+// the returned value stays the *APIError that v1.7.0 returned.
 func withBodyCodeError(apiErr *APIError, bodyCode string) *APIError {
+	if sentinel, ok := bodyCodeSentinels[bodyCode]; ok {
+		apiErr.kind = sentinel
+	}
 	if bodyCode == bodyCodeBudgetExceeded {
 		budgetErr := newBudgetExceeded(nil)
 		budgetErr.Message = apiErr.Message

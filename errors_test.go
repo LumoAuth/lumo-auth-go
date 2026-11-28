@@ -186,3 +186,46 @@ func TestOtherRateLimitsAreNoBudgetError(t *testing.T) {
 		}
 	}
 }
+
+// TestOAuthBodyCodesKeepTheirClassAtEveryStatus: LumoAuth answers a failed
+// client authentication with invalid_client as 401 (400 on earlier
+// servers), and unauthorized_client and access_denied as 400 (403 on
+// earlier servers). The class follows the body code, not the status
+// (sdk-contract/errors.json body_code_map).
+func TestOAuthBodyCodesKeepTheirClassAtEveryStatus(t *testing.T) {
+	cases := []struct {
+		code     string
+		sentinel error
+		other    error
+	}{
+		{"invalid_client", ErrAuthentication, ErrPermissionDenied},
+		{"unauthorized_client", ErrPermissionDenied, ErrAuthentication},
+		{"access_denied", ErrPermissionDenied, ErrAuthentication},
+	}
+	for _, tc := range cases {
+		for _, status := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden} {
+			resp := &http.Response{StatusCode: status, Header: http.Header{}}
+			err := error(apiErrorFromResponse(resp, []byte(`{"error":"`+tc.code+`","error_description":"refused"}`)))
+			if !errors.Is(err, tc.sentinel) || !errors.Is(err, ErrAPI) {
+				t.Errorf("%d %s: errors.Is(err, %v) = false", status, tc.code, tc.sentinel)
+			}
+			if errors.Is(err, tc.other) {
+				t.Errorf("%d %s: matches %v too", status, tc.code, tc.other)
+			}
+			if StatusCode(err) != status || ErrorCode(err) != tc.code {
+				t.Errorf("%d %s: StatusCode = %d, ErrorCode = %q", status, tc.code, StatusCode(err), ErrorCode(err))
+			}
+		}
+	}
+	// Another 400 stays a plain API error.
+	resp := &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{}}
+	err := error(apiErrorFromResponse(resp, []byte(`{"error":"invalid_grant"}`)))
+	if errors.Is(err, ErrAuthentication) || errors.Is(err, ErrPermissionDenied) || !errors.Is(err, ErrAPI) {
+		t.Errorf("invalid_grant: %v", err)
+	}
+	// A budget refusal is a rate-limit error at any status.
+	err = apiErrorFromResponse(&http.Response{StatusCode: http.StatusForbidden, Header: http.Header{}}, []byte(`{"error":"budget_exceeded"}`))
+	if !errors.Is(err, ErrBudgetExceeded) || !errors.Is(err, ErrRateLimited) || errors.Is(err, ErrPermissionDenied) {
+		t.Errorf("403 budget_exceeded: %v", err)
+	}
+}

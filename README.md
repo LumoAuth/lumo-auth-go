@@ -31,14 +31,24 @@ The SDK has the same namespaces and the same error codes as the [JS](../sdk-js) 
   - [Sign users in](#sign-users-in)
   - [Protect `net/http` routes](#protect-nethttp-routes)
   - [OAuth flows without the web helper](#oauth-flows-without-the-web-helper)
+  - [Sign in on a device without a browser](#sign-in-on-a-device-without-a-browser)
+  - [Push the authorization request first (PAR)](#push-the-authorization-request-first-par)
+  - [Sign the request and the answer (JAR, JARM, FAPI 2)](#sign-the-request-and-the-answer-jar-jarm-fapi-2)
+  - [Ask a person to approve a sign-in on their phone (CIBA)](#ask-a-person-to-approve-a-sign-in-on-their-phone-ciba)
+  - [Check a token at LumoAuth (introspection)](#check-a-token-at-lumoauth-introspection)
+  - [Register clients (dynamic client registration)](#register-clients-dynamic-client-registration)
+  - [Authenticate an app instance with an attestation](#authenticate-an-app-instance-with-an-attestation)
   - [Run an AI agent](#run-an-ai-agent)
   - [Ask a human to approve an action](#ask-a-human-to-approve-an-action)
   - [Just-in-Time permissions](#just-in-time-permissions)
   - [Act on behalf of a user (delegation)](#act-on-behalf-of-a-user-delegation)
+  - [Use tokens of other services (token vault)](#use-tokens-of-other-services-token-vault)
   - [Get a token for an MCP server](#get-a-token-for-an-mcp-server)
+  - [Connect to an MCP server with the official MCP Go SDK](#connect-to-an-mcp-server-with-the-official-mcp-go-sdk)
   - [Sign in with the workload's identity: attestation](#sign-in-with-the-workloads-identity-attestation)
   - [Bind tokens to a key with DPoP](#bind-tokens-to-a-key-with-dpop)
   - [Verify LumoAuth tokens in your MCP server](#verify-lumoauth-tokens-in-your-mcp-server)
+  - [Verify a JIT approval in your MCP server](#verify-a-jit-approval-in-your-mcp-server)
   - [Check access to an MCP tool](#check-access-to-an-mcp-tool)
   - [Verify requests from personal agents](#verify-requests-from-personal-agents)
   - [AAuth: cryptographic agent identity](#aauth-cryptographic-agent-identity)
@@ -573,6 +583,11 @@ The router handles three paths:
 | `HTTPClient` | The client for the token and UserInfo calls | a client with a 10-second timeout |
 | `SkipCertValidation` | Turns off TLS verification. Use it for local development only. | off |
 | `Store` | Another `sessions.Store` (gorilla/sessions), for example a server-side store. With a `Store`, `SessionSecret`, `CookieSecure` and `SessionMaxAge` are not used. | the encrypted cookie |
+| `ClientAuth` | Authenticates the app with a key instead of `ClientSecret`: `AssertionSigner` (`private_key_jwt`, a new assertion for each request) or `Attestation`. The pushed request, the code exchange, the refresh and the revocation at logout use it. Leave `ClientSecret` empty. | none |
+| `RequestObjectSigner` | Signs each sign-in request as a request object (JAR). With `UsePAR` it is pushed; otherwise it goes in the redirect. It may be the key of `ClientAuth.AssertionSigner`. | none |
+| `DPoP` | Binds the user's tokens to this key: the pushed request, the code exchange and the refresh carry a proof, and UserInfo and `ClientForRequest` present the tokens with the DPoP scheme. Every instance of the app must load the same key (`LoadDPoPSigner`). | none |
+| `UsePAR` | Pushes each sign-in request to LumoAuth first (RFC 9126). The browser then gets only `client_id` and `request_uri`. Turn it on for applications with **Require PAR**. | off |
+| `ResponseMode` | `"jwt"` or `"query.jwt"`: LumoAuth signs its answer (JARM), and the callback verifies it and refuses an unsigned one. `form_post.jwt` and `fragment.jwt` are refused: the cookie does not come with a cross-site POST, and a fragment never reaches the server. | the plain answer |
 
 Add scopes to `Scope` for the calls that your app makes as the user. Add `authz:read` when the
 app lists the user's permissions or reads roles from `Agents.Me`. Add `abac:read` when it runs
@@ -708,6 +723,246 @@ forAPI, err := client.Auth.ClientCredentialsWithParams(ctx, lumoauth.ClientCrede
 
 Set `AccessType: "offline"` on `AuthorizationURLParams` to ask for a refresh token.
 
+#### How your application authenticates
+
+The calls below take a `lumoauth.ClientAuth`: the client ID and at most one credential.
+
+| Field | Method |
+| --- | --- |
+| `ClientID` alone | A public client, which sends only `client_id` |
+| `ClientSecret` | The secret in form fields, or with `ClientAuthMethod: lumoauth.ClientSecretBasic` in an HTTP Basic header |
+| `AssertionSigner` | `private_key_jwt`: the SDK signs a new client assertion for each request |
+| `ClientAssertion` | An assertion that you signed. It works once, so the polling calls refuse it |
+| `Attestation` | Attestation-based client authentication; see [Authenticate an app instance with an attestation](#authenticate-an-app-instance-with-an-attestation) |
+
+`ExchangeCodeParams` and `RefreshTokenParams` take a `ClientAuth` too, for applications that
+authenticate with a key. A refused client authentication is an `*APIError` with the code
+`invalid_client` that matches `ErrAuthentication`, at 401 and at 400 alike.
+
+### Sign in on a device without a browser
+
+The device authorization grant (RFC 8628) signs a person in on a device that cannot show a
+sign-in page: a CLI, a TV app, an agent on a server. The device shows a code, and the person
+enters it on their phone or laptop. The application needs the device code grant.
+
+```go
+auth := lumoauth.ClientAuth{ClientID: os.Getenv("LUMO_CLIENT_ID")} // a public client
+start, err := client.Auth.DeviceAuthorization(ctx, lumoauth.DeviceAuthorizationParams{
+    ClientAuth: auth,
+    Scopes:     []string{"openid", "profile", "offline_access"},
+})
+if err != nil {
+    return err
+}
+fmt.Printf("Open %s and enter %s\n", start.VerificationURI, start.UserCode)
+
+tokens, err := client.Auth.PollDeviceToken(ctx, start.DeviceCode, start.PollOptions(auth))
+switch {
+case errors.Is(err, lumoauth.ErrApprovalDenied):
+    // The person denied the request.
+case errors.Is(err, lumoauth.ErrApprovalTimeout):
+    // The code expired before the person answered.
+case err != nil:
+    return err
+}
+```
+
+`PollDeviceToken` waits `Interval` before each poll (5 seconds by default) and keeps polling on
+`authorization_pending`. On `slow_down` it waits 5 seconds longer from then on. It stops at
+`ExpiresIn`, or when the context ends. `VerificationURIComplete` holds the code already, for a
+QR code. A confidential client authenticates with its credential instead of `ClientID` alone.
+
+### Push the authorization request first (PAR)
+
+With pushed authorization requests (RFC 9126), your server sends the parameters of a sign-in to
+LumoAuth first. The browser then gets only `client_id` and a `request_uri`, so it never sees or
+changes the parameters. Applications with **Require PAR** or a FAPI profile must sign in this
+way.
+
+```go
+auth := lumoauth.ClientAuth{ClientID: clientID, ClientSecret: clientSecret}
+pushed, err := client.Auth.PushAuthorizationRequest(ctx, lumoauth.AuthorizationURLParams{
+    RedirectURI:   "https://app.example.com/callback",
+    Scope:         "openid profile",
+    State:         state,
+    CodeChallenge: challenge,
+}, auth)
+if err != nil {
+    return err
+}
+redirect, err := client.Auth.AuthorizationURL(lumoauth.AuthorizationURLParams{
+    ClientID: clientID, RequestURI: pushed.RequestURI,
+})
+```
+
+The callback and the code exchange stay the same. `WebAuth` does this for you with
+`UsePAR: true`. With a DPoP signer on the client (`WithDPoP`), the pushed request carries a
+proof, which binds the authorization code to the key.
+
+### Sign the request and the answer (JAR, JARM, FAPI 2)
+
+For a web app, `WebAuth` does all of it. An application with the FAPI 2.0 profile "Advanced"
+signs in like this:
+
+```go
+key, err := lumoauth.LoadClientAssertionSigner(os.Getenv("APP_PRIVATE_KEY"),
+    lumoauth.ClientAssertionOptions{KeyID: "app-key-1", Algorithm: "PS256"})
+dpop, err := lumoauth.LoadDPoPSigner(os.Getenv("APP_DPOP_KEY")) // the same key on every instance
+auth, err := lumoauth.NewWebAuth(lumoauth.WebConfig{
+    Organization:        "acme-corp",
+    ClientID:            os.Getenv("LUMO_CLIENT_ID"),
+    ClientAuth:          &lumoauth.ClientAuth{AssertionSigner: key}, // private_key_jwt, no secret
+    RequestObjectSigner: key,                                        // JAR
+    UsePAR:              true,                                       // PAR
+    ResponseMode:        lumoauth.ResponseModeJWT,                   // JARM
+    DPoP:                dpop,                                       // DPoP-bound tokens
+    SessionSecret:       os.Getenv("SESSION_SECRET"),
+})
+```
+
+The same steps without the web helper:
+
+A signed request object (JAR, RFC 9101) proves that the parameters come from your
+application. A signed answer (JARM) proves that the code comes from LumoAuth and is for your
+application. The FAPI 2.0 profile "Advanced" needs both, plus PAR, DPoP and a key instead of a
+secret.
+
+```go
+signer, err := lumoauth.LoadClientAssertionSigner(os.Getenv("APP_PRIVATE_KEY"),
+    lumoauth.ClientAssertionOptions{KeyID: "app-key-1", Algorithm: "PS256"})
+// Register signer.JWKS() (the public key) on the application.
+dpop, _ := lumoauth.NewDPoPSigner()
+client, _ := lumoauth.New(lumoauth.WithoutCredential(), lumoauth.WithDPoP(dpop))
+auth := lumoauth.ClientAuth{ClientID: clientID, AssertionSigner: signer}
+
+object, err := client.Auth.CreateRequestObject(lumoauth.AuthorizationURLParams{
+    ClientID:      clientID,
+    RedirectURI:   "https://app.example.com/callback",
+    Scope:         "openid profile",
+    State:         state,
+    CodeChallenge: challenge,
+    ResponseMode:  lumoauth.ResponseModeJWT, // ask for a signed answer
+}, lumoauth.RequestObjectOptions{Signer: signer})
+pushed, err := client.Auth.PushAuthorizationRequest(ctx,
+    lumoauth.AuthorizationURLParams{ClientID: clientID, Request: object}, auth)
+// … redirect with pushed.RequestURI as above. In the callback:
+answer, err := client.Auth.VerifyAuthorizationResponse(ctx, r.URL.Query().Get("response"),
+    lumoauth.AuthorizationResponseOptions{ClientID: clientID, ExpectedState: state})
+if err != nil {
+    return err // not signed by the organization, not for this client, expired, another state
+}
+if answer.Error != "" {
+    return fmt.Errorf("sign-in failed: %s", answer.Error)
+}
+tokens, err := client.Auth.ExchangeCode(ctx, lumoauth.ExchangeCodeParams{
+    Code: answer.Code, RedirectURI: "https://app.example.com/callback",
+    CodeVerifier: verifier, ClientAuth: &auth,
+})
+```
+
+The request object has the header `typ: oauth-authz-req+jwt` and the claims of the request plus
+`iss` (the client ID), `aud` (the organization's issuer), `iat`, `nbf`, `exp` (5 minutes by
+default, at most 10) and a random `jti`. LumoAuth accepts RS256–RS512, PS256–PS512 and
+ES256–ES512 for it. `VerifyAuthorizationResponse` checks the signature against the
+organization's keys, `iss`, `aud` and `exp`, and refuses `alg: none` and HMAC. A verified error
+answer comes back with `Error` set and a nil error. `WebAuth` verifies the answer itself with
+`ResponseMode: "jwt"`.
+
+### Ask a person to approve a sign-in on their phone (CIBA)
+
+With OpenID CIBA, your application asks LumoAuth to sign a person in on their own device, by
+push or by an e-mail that links to their sign-in requests. Call centres and back offices use it:
+the person approves on their phone, and your server gets their tokens. The application must be
+confidential and have CIBA switched on.
+
+```go
+auth := lumoauth.ClientAuth{ClientID: clientID, ClientSecret: clientSecret}
+start, err := client.Auth.BackchannelAuthorize(ctx, lumoauth.BackchannelAuthorizeParams{
+    ClientAuth:     auth,
+    LoginHint:      "ada@acme.com",
+    Scopes:         []string{"openid", "profile"},
+    BindingMessage: "Call 4412", // shown to the person on both devices
+})
+if err != nil {
+    return err
+}
+tokens, err := client.Auth.PollBackchannelToken(ctx, start.AuthReqID, start.PollOptions(auth))
+```
+
+`PollBackchannelToken` follows the same rules and errors as `PollDeviceToken`. LumoAuth gives
+the same answer for a person that it does not know, so the start never confirms the hint. Set
+one of `LoginHint`, `IDTokenHint` and `LoginHintToken`.
+
+### Check a token at LumoAuth (introspection)
+
+A resource server that receives opaque tokens, or that must know whether a token was revoked,
+asks LumoAuth (RFC 7662):
+
+```go
+info, err := client.Auth.Introspect(ctx, token, lumoauth.IntrospectOptions{
+    ClientAuth: lumoauth.ClientAuth{ClientID: apiClientID, ClientSecret: apiClientSecret},
+})
+if err != nil {
+    return err
+}
+if !info.Active {
+    // expired, revoked, unknown, or not for this client
+}
+```
+
+An inactive token is a result, never an error. LumoAuth answers only about tokens that were
+issued to the calling client, or whose `aud` names it. Public clients cannot introspect. An
+agent introspects with its own client ID and secret.
+
+### Register clients (dynamic client registration)
+
+MCP clients and agents can register themselves (RFC 7591):
+
+```go
+registered, err := client.Auth.RegisterClient(ctx, lumoauth.ClientMetadata{
+    ClientName:              "Acme field app",
+    RedirectURIs:            []string{"http://localhost:4400/callback"},
+    ApplicationType:         "native", // a loopback redirect
+    TokenEndpointAuthMethod: "client_secret_basic",
+}, lumoauth.RegisterClientOptions{InitialAccessToken: os.Getenv("LUMO_INITIAL_ACCESS_TOKEN")})
+if err != nil {
+    return err
+}
+// Store registered.ClientSecret and registered.RegistrationAccessToken now.
+config, err := client.Auth.GetClientConfiguration(ctx, registered.ClientID, registered.RegistrationAccessToken)
+```
+
+The initial access token is sent as the only credential. Without one, the client's API key is
+sent when it has one (it needs the scope `admin:clients:register`), and nothing otherwise, for
+an organization that allows open registration. A bearer token of the client is never sent:
+LumoAuth reads a bearer token here as an initial access token. `RegisteredClient` does not print
+its secret or its registration access token. Refused metadata is an `*APIError` with the code
+`invalid_client_metadata` or `invalid_redirect_uri`.
+
+### Authenticate an app instance with an attestation
+
+With attestation-based client authentication (`attest_jwt_client_auth`), each installed copy of
+an app has its own key. Your attester backend vouches for that key in a JWT. The app then sends
+the attester's JWT and a new proof of possession with each request, instead of a secret.
+
+```go
+instanceKey, _ := lumoauth.GenerateClientAssertionSigner("ES256", "")
+// Send instanceKey.PublicJWK() to your attester, and receive its JWT for this instance.
+auth := lumoauth.ClientAuth{
+    ClientID:    clientID,
+    Attestation: &lumoauth.ClientAttestation{Attestation: attesterJWT, InstanceKey: instanceKey},
+}
+tokens, err := client.Auth.PollBackchannelToken(ctx, authReqID, lumoauth.PollOptions{ClientAuth: auth})
+// or: client.Auth.Introspect, PushAuthorizationRequest, ExchangeCode with ClientAuth: &auth
+```
+
+The SDK sends the `OAuth-Client-Attestation` header (the attester's JWT as it is) and the
+`OAuth-Client-Attestation-PoP` header, plus `client_id` in the body. The proof has the header
+`typ: oauth-client-attestation-pop+jwt` and the claims `iss` (the client ID), `aud` (the
+organization's issuer), `iat`, `exp` (60 seconds), a random `jti` and `challenge` when you set
+one. The instance key must be an RSA or EC key: LumoAuth does not accept EdDSA here.
+`client.Auth.ClientAttestationHeaders` builds the two headers for a request of your own.
+
 ### Run an AI agent
 
 An `Agent` authenticates with the OAuth client credentials grant. It caches the token, renews
@@ -747,6 +1002,18 @@ server evaluated. `DecidedBy` names the check that produced the answer:
 relationships) or `DecidedByDenyOverride` (an attribute policy denied what a capability
 allowed). As with ABAC, the server sets `ip`, `userAgent`, `requestMethod` and `requestPath`
 itself and moves your values under `pep`.
+
+To put the decision's audit entries into your trace, send the W3C `traceparent` of the current
+span. LumoAuth stores its trace ID with the entries:
+
+```go
+result, err := agent.AskWithOptions(ctx, "tickets:read", nil, lumoauth.AskOptions{
+    Traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+})
+```
+
+`IsAllowedWithOptions` is the same call reduced to a boolean. A value that is not in the
+`traceparent` format is a `ValidationError`, and nothing is sent.
 
 Check capabilities and the budget:
 
@@ -1015,6 +1282,33 @@ Delegated tokens carry an `act` claim that records the chain. `lumoauth.ParseAct
 reads it for logs and audit. It does not verify the signature, so never use it to decide
 access.
 
+### Use tokens of other services (token vault)
+
+The token vault keeps tokens of other services (GitHub, Google, Slack, …) for your
+organization and for the people who linked their accounts. An agent asks for a live token of a
+connection that allows it:
+
+```go
+connections, err := agent.ListConnections(ctx)
+// Each AgentConnection has ConnectionID, Name, Provider, UserDelegated, MachineGrantStatus, …
+
+token, err := agent.GetConnectionToken(ctx, "conn_1f3a9c2b7d8e4a5f6b0c1d2e",
+    lumoauth.ConnectionTokenParams{UserID: "ada@acme.com"}) // for a user-delegated connection
+if apiErr, ok := lumoauth.AsAPIError(err); ok && apiErr.Code == lumoauth.VaultGrantNotFound {
+    // The person has not linked the account yet.
+}
+req.Header.Set("Authorization", token.Header())
+```
+
+LumoAuth renews the token when needed; the refresh token never leaves LumoAuth. For a person's
+connection, the agent must be allowed to act on behalf of users, and the person must have
+allowed this agent on their grant. Refusals keep the server's code: `VaultGrantNotFound`
+(matches `ErrNotFound`), `VaultAgentNotAllowed` and `VaultDelegationNotAllowed` (match
+`ErrPermissionDenied`), `grant_revoked`, `grant_expired` and `refresh_failed` (409), and
+`budget_exceeded`. Printing a `ConnectionToken` with `fmt` or `log/slog` never shows the token,
+so do not log `AccessToken` yourself. Set `Traceparent` in `ConnectionTokenParams` to put the
+audit entry into your trace.
+
 ### Get a token for an MCP server
 
 An MCP server that is secured by LumoAuth accepts only tokens issued for it. Exchange the
@@ -1038,6 +1332,43 @@ that are bound to a key. Give the agent a DPoP signer and the same call returns 
 With a plain `Client`, call `client.Mcp.Token(ctx, serverID, subjectToken)`. Pass an empty
 `subjectToken` to exchange the client's own bearer token. `TokenDetailed` returns the full
 response, including `TokenType` (`Bearer` or `DPoP`).
+
+### Connect to an MCP server with the official MCP Go SDK
+
+`lumoauth.NewMCPTransport` is an `http.RoundTripper` for the official MCP Go SDK
+(`github.com/modelcontextprotocol/go-sdk`). It adds the agent's MCP token to each request; it
+is not a second MCP client:
+
+```go
+transport, err := lumoauth.NewMCPTransport(agent, lumoauth.MCPTransportOptions{
+    Resource: "https://mcp.example.com/mcp", // the registered Resource URI; "" = read it from the server
+})
+if err != nil {
+    return err
+}
+client := mcp.NewClient(&mcp.Implementation{Name: "invoice-agent", Version: "1.0.0"}, nil)
+session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+    Endpoint:   "https://mcp.example.com/mcp",
+    HTTPClient: transport.Client(),
+}, nil)
+```
+
+The transport:
+
+- gets the token with `agent.Mcp` (a token exchange for the resource), keeps it and renews it
+  60 seconds before it expires;
+- adds the token only to requests for the resource's origin and path, never to another server;
+- sends a DPoP-bound token (`AgentConfig.DPoP`) with the DPoP scheme and a new proof for each
+  request, and sends the request again once when the server asks for a DPoP nonce;
+- reads the protected resource metadata (RFC 9728) once when the server answers 401 with a
+  `resource_metadata` address. Without `Resource`, it learns the resource from there. It sends
+  no token when the metadata names a resource on another origin, or does not list the agent's
+  organization as an authorization server. A configured `Resource` that differs from the
+  server's is a `ConfigError`;
+- sends a request again once with a new token after a 401, and returns the second 401 as it is.
+
+A 403 (`insufficient_scope`) comes back unchanged: the agent's token already holds every scope
+that its capabilities cover. The transport adds no dependency to this module.
 
 ### Sign in without a secret: private key JWT
 
@@ -1204,6 +1535,37 @@ protect := lumoauth.RequireAccessToken(lumoauth.AccessTokenVerifyOptions{
 ```
 
 `VerifyAuthToken` is the separate verifier for AAuth `auth+jwt` tokens.
+
+### Verify a JIT approval in your MCP server
+
+When a person approves an agent's JIT request, LumoAuth issues a JIT token for the approval.
+A client sends it next to its MCP access token, in the `X-LumoAuth-Jit-Token` header. Verify it
+with the caller's verified access token:
+
+```go
+claims, _ := lumoauth.AccessTokenFromContext(r.Context())
+approval, err := lumoauth.VerifyJitToken(r.Context(), r.Header.Get("X-LumoAuth-Jit-Token"), lumoauth.JitTokenVerifyOptions{
+    Issuer: "https://app.lumoauth.dev/orgs/acme-corp/api/v1",
+    Caller: claims,
+    RequiredDetails: []map[string]any{
+        {"type": "payment_initiation", "actions": []string{"refund"}, "identifier": "INV-1001"},
+    },
+})
+if err != nil {
+    // lumoauth.RejectionReason(err): jit_token_not_for_caller, insufficient_authorization_details, …
+}
+```
+
+A JIT token is not an access token: its `typ` is `JWT`, its `aud` is the organization ID, and
+the approval is in `permissions.authorization_details`. `VerifyJitToken` checks the signature
+against the organization's keys, `iss`, `aud`, `jit: true`, `exp`, `nbf` and `iat`. It also
+checks that the approval belongs to the caller: the same person, and the same agent (the
+access token's `act.sub` for a delegated call, else its `sub`). Without a `Caller`, set
+`ExpectedSubject` and `ExpectedAgent`. `approval.Covers(details...)` tests further entries. The
+SDK does not check revocation before `exp`; introspect the token for an action with
+consequences. These are the rules of every LumoAuth SDK and MCP package.
+
+This SDK has no verifier for transaction tokens: LumoAuth documents no procedure to verify them.
 
 ### Check access to an MCP tool
 
@@ -1701,8 +2063,8 @@ case err != nil:
 | --- | --- | --- |
 | `ErrLumoAuth` | Any error from this SDK | the code below |
 | `ErrAPI` | Any response with a status that is not 2xx | `API_ERROR` |
-| `ErrAuthentication` | 401: the credential is missing, invalid or expired | `AUTHENTICATION_ERROR` |
-| `ErrPermissionDenied` | 403: the caller may not do this | `PERMISSION_DENIED`, or the code in the body |
+| `ErrAuthentication` | 401: the credential is missing, invalid or expired; also `invalid_client` at any status | `AUTHENTICATION_ERROR`, or the code in the body |
+| `ErrPermissionDenied` | 403: the caller may not do this; also `unauthorized_client` and `access_denied` at any status | `PERMISSION_DENIED`, or the code in the body |
 | `ErrNotFound` | 404 | `NOT_FOUND` |
 | `ErrRateLimited` | 429: too many requests | `RATE_LIMITED` |
 | `ErrValidation` | Bad input, or a response that the SDK cannot use | `VALIDATION_ERROR` |
@@ -1730,6 +2092,14 @@ code `budget_exceeded`. The error is an `*APIError` that matches both `ErrRateLi
 `ErrBudgetExceeded`, and `errors.As` finds a `*BudgetError` in it, with the same `RetryAfter`.
 Code that handles the rate limit keeps working. `Agent.CheckBudget` returns a `*BudgetError` too,
 without a request; its `Budget` field holds the budget that it checked.
+
+OAuth endpoints answer some errors with a status that depends on the request: `invalid_client`
+with 401 (400 on earlier servers), `unauthorized_client` and `access_denied` with 400 (403 on
+earlier servers). The class follows the code, not the status: `invalid_client` matches
+`ErrAuthentication`, and the other two match `ErrPermissionDenied`. `StatusCode(err)` and
+`ErrorCode(err)` still give what the server sent. In `PollDeviceToken` and
+`PollBackchannelToken`, `access_denied` is a person's denial instead: an `*ApprovalError` that
+matches `ErrApprovalDenied`.
 
 The helpers `AsAPIError(err)`, `StatusCode(err)` and `ErrorCode(err)` read these values
 without `errors.As`. Errors wrap their causes, so `errors.Is(err, context.DeadlineExceeded)`
@@ -1791,6 +2161,14 @@ API keys are not accepted on ABAC routes.
 | `Revoke(ctx, params)` | Revokes an access or refresh token |
 | `EndSessionURL(params)` | Builds the end-session (RP-initiated logout) URL |
 | `UserInfo(ctx, accessToken)` | The OpenID Connect UserInfo claims |
+| `DeviceAuthorization(ctx, params)`, `PollDeviceToken(ctx, deviceCode, opts)` | The device authorization grant (RFC 8628) |
+| `PushAuthorizationRequest(ctx, params, auth)` | Pushed authorization request (RFC 9126); `AuthorizationURL` with `RequestURI` builds the redirect |
+| `BackchannelAuthorize(ctx, params)`, `PollBackchannelToken(ctx, authReqID, opts)` | OpenID CIBA for an application (poll mode) |
+| `Introspect(ctx, token, opts)` | Token introspection (RFC 7662) |
+| `RegisterClient(ctx, metadata, opts)`, `GetClientConfiguration(ctx, clientID, registrationAccessToken)` | Dynamic client registration (RFC 7591) and its read (RFC 7592) |
+| `CreateRequestObject(params, opts)` | A signed request object (JAR, RFC 9101) |
+| `VerifyAuthorizationResponse(ctx, response, opts)` | Verifies a JARM answer |
+| `ClientAttestationHeaders(attestation)` | The headers of attestation-based client authentication |
 
 ### `client.Agents` and `Agent`
 
@@ -1804,6 +2182,8 @@ API keys are not accepted on ABAC routes.
 | `Agent.MCPToken(ctx, serverID)` | A token for an MCP server | agent credential |
 | `AuthorizeMcpTool(ctx, serverID, tool)`, `Agent.AuthorizeMcpTool` | May the agent run this MCP tool? A deny returns `Allowed` false | agent credential |
 | `Attest(ctx, params)`, `lumoauth.AttestWorkload(ctx, opts)` | Trades a workload's OIDC token for an agent access token | none: the workload's token is the credential |
+| `AskWithOptions`, `IsAllowedWithOptions` | `Ask` with a `traceparent` | agent credential |
+| `ListConnections(ctx)`, `GetConnectionToken(ctx, connectionID, params)` | The token vault: connections and a live token of one | agent credential (not a token narrowed to some scopes) |
 
 ### `client.Approvals`
 
@@ -1879,6 +2259,9 @@ scopes include `poppy:verify`. They send HTTP Basic and no other credential.
 | `NewDelegationChain(agent, redirectURI)` | Deprecated: its consent flow cannot work with an agent's ID |
 | `VerifyAuthToken`, `NewJWKSCache`, `NewJWKSCacheForCustomDomain`, `FetchIssuerJWKS` | Verify AAuth tokens |
 | `VerifyAccessToken`, `RequireAccessToken`, `AccessTokenFromContext`, `DPoPRequestFromHTTP`, `NewAccessTokenKeyCache`, `NewAccessTokenKeyCacheForCustomDomain`, `FetchAccessTokenJWKS`, `NewMemoryReplayCache`, `RejectionReason` | Verify LumoAuth access tokens in an MCP server |
+| `VerifyJitToken`, `OrgIDFromIssuer` | Verify a JIT approval in an MCP server |
+| `NewMCPTransport(agent, opts)` | An `http.RoundTripper` that adds the agent's MCP token, for the official MCP Go SDK |
+| `IsJARMResponseMode(mode)` | Whether a response mode returns a signed answer |
 | `NewDPoPSigner`, `NewDPoPSignerEd25519`, `NewDPoPSignerFromKey`, `LoadDPoPSigner`, `GenerateDPoPKeyPEM`, `DPoPBound`, `DPoPAccessTokenHash` | DPoP keys and helpers |
 | `GenerateKeypair`, `LoadPrivateKey`, `PublicJWK`, `SignRequest` | AAuth key and signing helpers |
 | `UserFromContext`, `TokensFromContext` | Read the session in a handler |

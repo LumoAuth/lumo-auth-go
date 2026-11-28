@@ -19,12 +19,21 @@ It exposes these entry points, one per kind of caller:
   - [VerifyAccessToken] and [RequireAccessToken] — for an MCP server or
     API that receives LumoAuth access tokens: local verification against
     the organization's keys, including DPoP sender-constraint checks.
-    [DPoPSigner] is the client side of DPoP (RFC 9449).
+    [DPoPSigner] is the client side of DPoP (RFC 9449). [VerifyJitToken]
+    verifies a JIT approval that a client sends with its access token.
+
+  - [MCPTransport] — an http.RoundTripper for the official MCP Go SDK that
+    adds an agent's MCP token to each request.
 
   - [WebAuth] — browser sign-in. Wires the OAuth 2.1 Authorization Code +
     PKCE flow into any net/http-compatible router, with sessions in an
     encrypted cookie or in a session store of your choice
-    (WebConfig.Store).
+    (WebConfig.Store), optionally with pushed and signed requests
+    (WebConfig.UsePAR, WebConfig.ResponseMode).
+
+  - [AuthResource] (client.Auth) — the OAuth endpoints for your own flows:
+    device authorization, PAR, CIBA, introspection, dynamic client
+    registration, signed request objects (JAR) and answers (JARM).
 
   - [PoppyResource] (client.Poppy) — for an API that personal agents call
     (Personal Agent Protocol). It asks LumoAuth to verify the Poppy-Session

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"sync"
 )
 
 // RFC 8693 token-exchange constants.
@@ -29,20 +30,37 @@ const (
 // userinfo, and revoke.
 type AuthResource struct {
 	http *httpClient
+	// clock is the time source of the polling calls; nil means real time.
+	clock pollClock
+
+	// keysMu guards keys: the organization's signing keys, fetched on the
+	// first VerifyAuthorizationResponse.
+	keysMu sync.Mutex
+	keys   *AccessTokenKeyCache
 }
 
-// AuthorizationURLParams describes an authorization-code redirect.
+// AuthorizationURLParams describes an authorization-code redirect. The same
+// parameters make a pushed authorization request (PushAuthorizationRequest)
+// and a signed request object (CreateRequestObject).
 type AuthorizationURLParams struct {
 	// ClientID is the OAuth client initiating the flow. Required.
 	ClientID string
-	// RedirectURI must match one registered on the client. Required.
+	// RedirectURI must match one registered on the client. Required, except
+	// with RequestURI or Request.
 	RedirectURI string
 	// Scope defaults to "openid profile email".
 	Scope string
 	// State is the CSRF token echoed back to the redirect URI.
 	State string
+	// Nonce is the OpenID Connect nonce that the ID token carries back.
+	Nonce string
 	// ResponseType defaults to "code".
 	ResponseType string
+	// ResponseMode is how the answer comes back: "query" (the default for
+	// code), or a JARM mode ("jwt", "query.jwt", "form_post.jwt",
+	// "fragment.jwt") that signs it. Verify a JARM answer with
+	// VerifyAuthorizationResponse.
+	ResponseMode string
 	// CodeChallenge enables PKCE. When set and CodeChallengeMethod is
 	// empty, "S256" is used.
 	CodeChallenge       string
@@ -51,25 +69,80 @@ type AuthorizationURLParams struct {
 	Prompt string
 	// AccessType set to "offline" requests a refresh token.
 	AccessType string
+	// Resource is the RFC 8707 resource indicator: the absolute URL of the
+	// API that the token is for.
+	Resource string
 	// Extra adds arbitrary query parameters.
 	Extra map[string]string
+
+	// RequestURI is the request_uri of a pushed authorization request
+	// (PushAuthorizationRequest). The URL then carries only client_id and
+	// request_uri, and every other field must be empty.
+	RequestURI string
+	// Request is a signed request object (CreateRequestObject), sent by
+	// value. The URL then carries only client_id and request, and every
+	// other field must be empty: the parameters are in the object.
+	Request string
 }
 
 // AuthorizationURL builds the URL to redirect a user to in order to start
 // the authorization-code flow.
+//
+// After a pushed authorization request, pass only ClientID and its
+// RequestURI: the URL then carries client_id and request_uri alone.
 func (r *AuthResource) AuthorizationURL(params AuthorizationURLParams) (string, error) {
 	if params.ClientID == "" {
 		return "", NewValidationError("ClientID is required to build an authorization URL")
 	}
-	if params.RedirectURI == "" {
-		return "", NewValidationError("RedirectURI is required to build an authorization URL")
-	}
-
 	authorizeURL, err := r.http.routeURL(RouteOAuthAuthorize, nil)
 	if err != nil {
 		return "", err
 	}
+	query := url.Values{}
+	switch {
+	case params.RequestURI != "" || params.Request != "":
+		if params.RequestURI != "" && params.Request != "" {
+			return "", NewValidationError("set RequestURI or Request, not both")
+		}
+		if params.hasRequestParameters() {
+			return "", NewValidationError("with RequestURI or Request, the authorization URL carries only client_id and the request: leave the other fields empty (they are in the pushed request or the request object)")
+		}
+		query.Set("client_id", params.ClientID)
+		if params.RequestURI != "" {
+			query.Set("request_uri", params.RequestURI)
+		} else {
+			query.Set("request", params.Request)
+		}
+	default:
+		query, err = authorizationParameters(params)
+		if err != nil {
+			return "", err
+		}
+	}
+	return authorizeURL + "?" + query.Encode(), nil
+}
 
+// hasRequestParameters reports whether any authorization parameter other
+// than ClientID, RequestURI and Request is set.
+func (p AuthorizationURLParams) hasRequestParameters() bool {
+	return p.RedirectURI != "" || p.Scope != "" || p.State != "" || p.Nonce != "" || p.ResponseType != "" ||
+		p.ResponseMode != "" || p.CodeChallenge != "" || p.CodeChallengeMethod != "" || p.Prompt != "" ||
+		p.AccessType != "" || p.Resource != "" || len(p.Extra) > 0
+}
+
+// authorizationParameters is the parameter set of an authorization request:
+// the query of the authorization URL, the body of a pushed request, the
+// claims of a request object.
+func authorizationParameters(params AuthorizationURLParams) (url.Values, error) {
+	if params.ClientID == "" {
+		return nil, NewValidationError("ClientID is required for an authorization request")
+	}
+	if params.RedirectURI == "" {
+		return nil, NewValidationError("RedirectURI is required for an authorization request")
+	}
+	if err := validateResource(params.Resource); err != nil {
+		return nil, err
+	}
 	scope := params.Scope
 	if scope == "" {
 		scope = "openid profile email"
@@ -84,9 +157,9 @@ func (r *AuthResource) AuthorizationURL(params AuthorizationURLParams) (string, 
 	query.Set("client_id", params.ClientID)
 	query.Set("redirect_uri", params.RedirectURI)
 	query.Set("scope", scope)
-	if params.State != "" {
-		query.Set("state", params.State)
-	}
+	setIfNotEmpty(query, "state", params.State)
+	setIfNotEmpty(query, "nonce", params.Nonce)
+	setIfNotEmpty(query, "response_mode", params.ResponseMode)
 	if params.CodeChallenge != "" {
 		method := params.CodeChallengeMethod
 		if method == "" {
@@ -95,17 +168,13 @@ func (r *AuthResource) AuthorizationURL(params AuthorizationURLParams) (string, 
 		query.Set("code_challenge", params.CodeChallenge)
 		query.Set("code_challenge_method", method)
 	}
-	if params.Prompt != "" {
-		query.Set("prompt", params.Prompt)
-	}
-	if params.AccessType != "" {
-		query.Set("access_type", params.AccessType)
-	}
+	setIfNotEmpty(query, "prompt", params.Prompt)
+	setIfNotEmpty(query, "access_type", params.AccessType)
+	setIfNotEmpty(query, "resource", params.Resource)
 	for key, value := range params.Extra {
 		query.Set(key, value)
 	}
-
-	return authorizeURL + "?" + query.Encode(), nil
+	return query, nil
 }
 
 // ExchangeCodeParams describes an authorization-code exchange.
@@ -121,6 +190,10 @@ type ExchangeCodeParams struct {
 	// CodeVerifier is the PKCE verifier matching the challenge sent to
 	// the authorization endpoint.
 	CodeVerifier string
+	// ClientAuth, when set, authenticates the client instead of ClientID and
+	// ClientSecret (leave those empty): private_key_jwt with an
+	// AssertionSigner, attestation, HTTP Basic. FAPI applications need it.
+	ClientAuth *ClientAuth
 }
 
 // ExchangeCode trades an authorization code for tokens.
@@ -132,14 +205,37 @@ func (r *AuthResource) ExchangeCode(ctx context.Context, params ExchangeCodePara
 	form.Set("grant_type", "authorization_code")
 	form.Set("code", params.Code)
 	form.Set("redirect_uri", params.RedirectURI)
+	if params.CodeVerifier != "" {
+		form.Set("code_verifier", params.CodeVerifier)
+	}
+	if params.ClientAuth != nil {
+		return r.tokenRequestWithClientAuth(ctx, form, params.ClientID, params.ClientSecret, *params.ClientAuth)
+	}
 	form.Set("client_id", params.ClientID)
 	if params.ClientSecret != "" {
 		form.Set("client_secret", params.ClientSecret)
 	}
-	if params.CodeVerifier != "" {
-		form.Set("code_verifier", params.CodeVerifier)
-	}
 	return r.tokenRequest(ctx, form)
+}
+
+// tokenRequestWithClientAuth posts a grant with a ClientAuth, which signs new
+// single-use values on every attempt. The older ClientID/ClientSecret
+// fields must then be empty.
+func (r *AuthResource) tokenRequestWithClientAuth(ctx context.Context, grant url.Values, clientID, clientSecret string, auth ClientAuth) (*TokenResponse, error) {
+	if clientSecret != "" || (clientID != "" && clientID != auth.ClientID) {
+		return nil, NewValidationError("with ClientAuth, leave ClientID and ClientSecret empty")
+	}
+	if err := auth.validate(false); err != nil {
+		return nil, err
+	}
+	return r.tokenRequestBuilt(ctx, func() (url.Values, map[string]string, error) {
+		form := url.Values{}
+		for key, values := range grant {
+			form[key] = append([]string(nil), values...)
+		}
+		headers, err := r.clientAuthForm(form, auth, false)
+		return form, headers, err
+	})
 }
 
 // RefreshTokenParams describes a refresh-token grant.
@@ -153,6 +249,9 @@ type RefreshTokenParams struct {
 	// Scopes optionally narrows the refreshed token; must be a subset of
 	// the original grant.
 	Scopes []string
+	// ClientAuth, when set, authenticates the client instead of ClientID and
+	// ClientSecret (leave those empty); see ExchangeCodeParams.ClientAuth.
+	ClientAuth *ClientAuth
 }
 
 // RefreshToken exchanges a refresh token for a new access token.
@@ -163,12 +262,15 @@ func (r *AuthResource) RefreshToken(ctx context.Context, params RefreshTokenPara
 	form := url.Values{}
 	form.Set("grant_type", "refresh_token")
 	form.Set("refresh_token", params.RefreshToken)
+	if len(params.Scopes) > 0 {
+		form.Set("scope", joinScopes(params.Scopes))
+	}
+	if params.ClientAuth != nil {
+		return r.tokenRequestWithClientAuth(ctx, form, params.ClientID, params.ClientSecret, *params.ClientAuth)
+	}
 	form.Set("client_id", params.ClientID)
 	if params.ClientSecret != "" {
 		form.Set("client_secret", params.ClientSecret)
-	}
-	if len(params.Scopes) > 0 {
-		form.Set("scope", joinScopes(params.Scopes))
 	}
 	return r.tokenRequest(ctx, form)
 }
@@ -423,6 +525,9 @@ type RevokeParams struct {
 	// ClientID and ClientSecret authenticate the revocation.
 	ClientID     string
 	ClientSecret string
+	// ClientAuth, when set, authenticates the client instead of ClientID and
+	// ClientSecret (leave those empty); see ExchangeCodeParams.ClientAuth.
+	ClientAuth *ClientAuth
 }
 
 // Revoke invalidates an access or refresh token. Revoking a refresh token
@@ -435,6 +540,23 @@ func (r *AuthResource) Revoke(ctx context.Context, params RevokeParams) error {
 	form.Set("token", params.Token)
 	if params.TokenTypeHint != "" {
 		form.Set("token_type_hint", params.TokenTypeHint)
+	}
+	if params.ClientAuth != nil {
+		auth := *params.ClientAuth
+		if params.ClientSecret != "" || (params.ClientID != "" && params.ClientID != auth.ClientID) {
+			return NewValidationError("with ClientAuth, leave ClientID and ClientSecret empty")
+		}
+		if err := auth.validate(false); err != nil {
+			return err
+		}
+		return r.postOAuthForm(ctx, RouteOAuthRevoke, func() (url.Values, map[string]string, error) {
+			attempt := url.Values{}
+			for key, values := range form {
+				attempt[key] = append([]string(nil), values...)
+			}
+			headers, err := r.clientAuthForm(attempt, auth, false)
+			return attempt, headers, err
+		}, false, nil)
 	}
 	if params.ClientID != "" {
 		form.Set("client_id", params.ClientID)
@@ -535,39 +657,17 @@ func (r *AuthResource) tokenRequestWith(ctx context.Context, form url.Values, ba
 	if basic != nil {
 		headers["Authorization"] = basic.header()
 	}
-	var token TokenResponse
-	if r.http.dpop == nil {
-		if err := r.http.call(ctx, RouteOAuthToken, nil, &request{Form: form, NoAuth: true, Headers: headers}, &token); err != nil {
-			return nil, err
-		}
-		return checkTokenResponse(&token)
-	}
+	return r.tokenRequestBuilt(ctx, func() (url.Values, map[string]string, error) { return form, headers, nil })
+}
 
-	tokenURL, err := r.http.dpopTokenURL()
-	if err != nil {
+// tokenRequestBuilt posts to the token endpoint with a form that build makes
+// for each attempt (a DPoP nonce retry gets new single-use values).
+func (r *AuthResource) tokenRequestBuilt(ctx context.Context, build oauthFormBuilder) (*TokenResponse, error) {
+	var token TokenResponse
+	if err := r.postOAuthForm(ctx, RouteOAuthToken, build, true, &token); err != nil {
 		return nil, err
 	}
-	for attempt := 0; ; attempt++ {
-		proof, err := r.http.dpop.Proof(http.MethodPost, tokenURL)
-		if err != nil {
-			return nil, err
-		}
-		reqHeaders := map[string]string{DPoPHeader: proof}
-		for k, v := range headers {
-			reqHeaders[k] = v
-		}
-		req := &request{Form: form, NoAuth: true, Headers: reqHeaders}
-		respHeaders, err := r.http.doHeaders(ctx, http.MethodPost, tokenURL, req, &token)
-		if err == nil {
-			return checkTokenResponse(&token)
-		}
-		// doRaw already remembered the DPoP-Nonce for this origin; retry
-		// once when that is all the server asked for.
-		if attempt == 0 && isUseDPoPNonce(err) && respHeaders.Get(DPoPNonceHeader) != "" {
-			continue
-		}
-		return nil, err
-	}
+	return checkTokenResponse(&token)
 }
 
 // checkTokenResponse rejects a 2xx token response without an access_token.

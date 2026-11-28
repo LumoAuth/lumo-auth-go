@@ -212,33 +212,45 @@ func TestContractBodyCodeMap(t *testing.T) {
 			t.Errorf("body_code_map names %s, which errors.json does not define", class)
 			continue
 		}
-		status := 400
+		// "whatever the HTTP status": the class's own status, and the
+		// statuses an OAuth endpoint uses for its errors.
+		statuses := []int{400, 401, 403}
 		if contract.Errors[i].Status != nil {
-			status = *contract.Errors[i].Status
+			statuses = append(statuses, *contract.Errors[i].Status)
 		}
-		// The code may arrive in any of the body fields that the contract lists.
-		for _, field := range contract.BodyFields.Code {
-			body, _ := json.Marshal(map[string]any{field: bodyCode, "error_description": "refused"})
-			resp := &http.Response{StatusCode: status, Header: http.Header{"Retry-After": {"7"}}}
-			err := error(apiErrorFromResponse(resp, body))
+		for _, status := range statuses {
+			// The code may arrive in any of the body fields that the contract lists.
+			for _, field := range contract.BodyFields.Code {
+				body, _ := json.Marshal(map[string]any{field: bodyCode, "error_description": "refused"})
+				resp := &http.Response{StatusCode: status, Header: http.Header{"Retry-After": {"7"}}}
+				err := error(apiErrorFromResponse(resp, body))
 
-			for c := class; c != ""; {
-				j := classes[c]
-				if sentinel, ok := sentinels[c]; ok && !errors.Is(err, sentinel) {
-					t.Errorf("%s in %q: the error does not match the sentinel of %s", bodyCode, field, c)
+				for c := class; c != ""; {
+					j := classes[c]
+					if sentinel, ok := sentinels[c]; ok && !errors.Is(err, sentinel) {
+						t.Errorf("%s in %q at %d: the error does not match the sentinel of %s", bodyCode, field, status, c)
+					}
+					c = contract.Errors[j].Parent
 				}
-				c = contract.Errors[j].Parent
-			}
-			switch contract.Errors[i].Go {
-			case "BudgetError":
-				var typed *BudgetError
-				if !errors.As(err, &typed) {
-					t.Errorf("%s in %q: errors.As(*BudgetError) = false", bodyCode, field)
-				} else if typed.RetryAfter != 7*time.Second {
-					t.Errorf("%s in %q: RetryAfter = %v, want 7s", bodyCode, field, typed.RetryAfter)
+				if StatusCode(err) != status || ErrorCode(err) != bodyCode {
+					t.Errorf("%s at %d: StatusCode %d, ErrorCode %q", bodyCode, status, StatusCode(err), ErrorCode(err))
 				}
-			default:
-				t.Errorf("%s: no errors.As check for the Go type %q; add one", class, contract.Errors[i].Go)
+				switch contract.Errors[i].Go {
+				case "BudgetError":
+					var typed *BudgetError
+					if !errors.As(err, &typed) {
+						t.Errorf("%s in %q at %d: errors.As(*BudgetError) = false", bodyCode, field, status)
+					} else if status == 429 && typed.RetryAfter != 7*time.Second {
+						t.Errorf("%s in %q: RetryAfter = %v, want 7s", bodyCode, field, typed.RetryAfter)
+					}
+				case "APIError":
+					var typed *APIError
+					if !errors.As(err, &typed) {
+						t.Errorf("%s in %q at %d: errors.As(*APIError) = false", bodyCode, field, status)
+					}
+				default:
+					t.Errorf("%s: no errors.As check for the Go type %q; add one", class, contract.Errors[i].Go)
+				}
 			}
 		}
 	}

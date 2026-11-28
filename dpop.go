@@ -409,10 +409,3 @@ func randomJTI() (string, error) {
 	}
 	return b64url(raw), nil
 }
-
-// dpopTokenURL is the absolute token endpoint URL for the transport's base
-// URL and org — the `htu` of a token-endpoint proof. On a custom domain it
-// is the prefix-less address on that domain.
-func (c *httpClient) dpopTokenURL() (string, error) {
-	return c.routeURL(RouteOAuthToken, nil)
-}

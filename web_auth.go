@@ -80,6 +80,40 @@ type WebConfig struct {
 	SessionMaxAge time.Duration
 	// SkipCertValidation disables TLS verification. Local development only.
 	SkipCertValidation bool
+	// ClientAuth authenticates the app with a key instead of ClientSecret
+	// (leave ClientSecret empty): AssertionSigner for private_key_jwt, which
+	// signs a new client assertion for each request, or Attestation. The
+	// pushed request, the code exchange, the refresh and the revocation at
+	// logout use it. ClientAuth.ClientID may stay empty (it is ClientID).
+	// ClientAssertion is refused: one assertion works once.
+	ClientAuth *ClientAuth
+	// RequestObjectSigner signs each sign-in request as a request object
+	// (JAR, RFC 9101): with UsePAR it is pushed, otherwise it goes in the
+	// redirect as the request parameter. Register its public key on the
+	// application; it may be the key of ClientAuth.AssertionSigner. FAPI 2
+	// Message Signing needs it.
+	RequestObjectSigner *ClientAssertionSigner
+	// DPoP binds the user's tokens to this key (RFC 9449): the pushed
+	// request, the code exchange and the refresh carry a proof, and the
+	// tokens are presented with the DPoP scheme (UserInfo, ClientForRequest).
+	// Every instance of the app must load the same key (LoadDPoPSigner), or
+	// a session's tokens stop working after a restart.
+	DPoP *DPoPSigner
+	// UsePAR pushes each sign-in request to LumoAuth first (pushed
+	// authorization requests, RFC 9126) and sends the browser to LumoAuth
+	// with only client_id and request_uri. The parameters then never pass
+	// through the browser. Applications with "Require PAR" or a FAPI
+	// profile need it. False (the default) puts the parameters in the
+	// redirect.
+	UsePAR bool
+	// ResponseMode asks LumoAuth to sign its answer (JARM): "jwt" or
+	// "query.jwt". The callback then reads the `response` parameter,
+	// verifies its signature, issuer, audience and expiry, and refuses an
+	// unsigned answer. "" (the default) is the plain query answer.
+	// form_post.jwt and fragment.jwt are refused: the session cookie
+	// (SameSite=Lax) does not come with a cross-site POST, and a fragment
+	// never reaches the server.
+	ResponseMode string
 	// Store replaces the session store, for example with a server-side
 	// store (gorilla's FilesystemStore, a Redis store) that keeps only an
 	// ID in the cookie. The session is named CookieName. With a Store,
@@ -152,6 +186,33 @@ func NewWebAuth(cfg WebConfig) (*WebAuth, error) {
 	if cfg.SessionSecret == "" && cfg.Store == nil {
 		return nil, NewConfigError("SessionSecret is required (use at least 32 random bytes), unless Store is set")
 	}
+	if cfg.ClientAuth != nil {
+		auth := *cfg.ClientAuth
+		if cfg.ClientSecret != "" {
+			return nil, NewConfigError("set ClientSecret or ClientAuth, not both")
+		}
+		if auth.ClientID == "" {
+			auth.ClientID = cfg.ClientID
+		}
+		if auth.ClientID != cfg.ClientID {
+			return nil, configErrorf("ClientAuth.ClientID %q is not ClientID %q", auth.ClientID, cfg.ClientID)
+		}
+		if auth.ClientAssertion != "" {
+			return nil, NewConfigError("ClientAuth.ClientAssertion works once, and WebAuth sends many requests: use AssertionSigner")
+		}
+		if err := auth.validate(true); err != nil {
+			return nil, NewConfigError("ClientAuth: " + err.Error())
+		}
+		cfg.ClientAuth = &auth
+	}
+	if cfg.RequestObjectSigner != nil && !requestObjectAlgorithms[cfg.RequestObjectSigner.Algorithm()] {
+		return nil, configErrorf("RequestObjectSigner signs with %s, which LumoAuth does not accept for request objects: use RS256–RS512, PS256–PS512 or ES256–ES512", cfg.RequestObjectSigner.Algorithm())
+	}
+	switch cfg.ResponseMode {
+	case "", "query", ResponseModeJWT, ResponseModeQueryJWT:
+	default:
+		return nil, configErrorf("ResponseMode %q is not supported by WebAuth: use \"jwt\" or \"query.jwt\" (a form_post answer arrives without the session cookie, a fragment never reaches the server)", cfg.ResponseMode)
+	}
 	if cfg.CallbackPath == "" {
 		cfg.CallbackPath = "/auth/callback"
 	}
@@ -201,6 +262,7 @@ func NewWebAuth(cfg WebConfig) (*WebAuth, error) {
 		httpClient:         cfg.HTTPClient,
 		skipCertValidation: cfg.SkipCertValidation,
 		userAgent:          userAgent(),
+		dpop:               cfg.DPoP,
 	})
 
 	return &WebAuth{cfg: cfg, store: store, client: client}, nil
@@ -241,7 +303,17 @@ func (w *WebAuth) ClientForRequest(req *http.Request) (*Client, error) {
 		httpClient:         w.cfg.HTTPClient,
 		skipCertValidation: w.cfg.SkipCertValidation,
 		userAgent:          userAgent(),
+		dpop:               w.cfg.DPoP,
 	}), nil
+}
+
+// clientAuth is how this app authenticates at LumoAuth: WebConfig.ClientAuth,
+// or the client ID with ClientSecret (none for a public client).
+func (w *WebAuth) clientAuth() ClientAuth {
+	if w.cfg.ClientAuth != nil {
+		return *w.cfg.ClientAuth
+	}
+	return ClientAuth{ClientID: w.cfg.ClientID, ClientSecret: w.cfg.ClientSecret}
 }
 
 // Router serves the sign-in endpoints: login, callback, and logout.
@@ -321,24 +393,45 @@ func (w *WebAuth) handleLogin(rw http.ResponseWriter, req *http.Request) {
 
 	session := w.session(req)
 	session.Values[sessionKeyFlow] = mustEncode(flowState{
-		Verifier:    verifier,
-		State:       state,
-		RedirectURI: redirectURI,
-		ReturnTo:    returnTo,
+		Verifier:     verifier,
+		State:        state,
+		RedirectURI:  redirectURI,
+		ReturnTo:     returnTo,
+		ResponseMode: w.cfg.ResponseMode,
 	})
 	if err := session.Save(req, rw); err != nil {
 		http.Error(rw, "could not save the session: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	authorizeURL, err := w.client.Auth.AuthorizationURL(AuthorizationURLParams{
+	params := AuthorizationURLParams{
 		ClientID:            w.cfg.ClientID,
 		RedirectURI:         redirectURI,
 		Scope:               w.cfg.Scope,
 		State:               state,
 		CodeChallenge:       challenge,
 		CodeChallengeMethod: "S256",
-	})
+	}
+	if w.cfg.ResponseMode != "query" {
+		params.ResponseMode = w.cfg.ResponseMode
+	}
+	if w.cfg.RequestObjectSigner != nil {
+		object, err := w.client.Auth.CreateRequestObject(params, RequestObjectOptions{Signer: w.cfg.RequestObjectSigner})
+		if err != nil {
+			http.Error(rw, "could not sign the request object: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		params = AuthorizationURLParams{ClientID: w.cfg.ClientID, Request: object}
+	}
+	if w.cfg.UsePAR {
+		pushed, err := w.client.Auth.PushAuthorizationRequest(req.Context(), params, w.clientAuth())
+		if err != nil {
+			http.Error(rw, "could not push the authorization request: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		params = AuthorizationURLParams{ClientID: w.cfg.ClientID, RequestURI: pushed.RequestURI}
+	}
+	authorizeURL, err := w.client.Auth.AuthorizationURL(params)
 	if err != nil {
 		http.Error(rw, "could not build the authorization URL: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -348,27 +441,55 @@ func (w *WebAuth) handleLogin(rw http.ResponseWriter, req *http.Request) {
 
 func (w *WebAuth) handleCallback(rw http.ResponseWriter, req *http.Request) {
 	query := req.URL.Query()
-	if errCode := query.Get("error"); errCode != "" {
-		http.Error(rw, errCode+": "+query.Get("error_description"), http.StatusBadRequest)
-		return
-	}
-	code := query.Get("code")
-	state := query.Get("state")
-	if code == "" || state == "" {
-		http.Error(rw, "missing code or state", http.StatusBadRequest)
-		return
+	session := w.session(req)
+	var flow flowState
+	rawFlow, _ := session.Values[sessionKeyFlow].(string)
+	flowErr := ""
+	if rawFlow == "" {
+		flowErr = "no login in progress"
+	} else if err := json.Unmarshal([]byte(rawFlow), &flow); err != nil {
+		flowErr = "corrupt session"
 	}
 
-	session := w.session(req)
-	rawFlow, _ := session.Values[sessionKeyFlow].(string)
-	if rawFlow == "" {
-		http.Error(rw, "no login in progress", http.StatusBadRequest)
-		return
-	}
-	var flow flowState
-	if err := json.Unmarshal([]byte(rawFlow), &flow); err != nil {
-		http.Error(rw, "corrupt session", http.StatusBadRequest)
-		return
+	var code, state string
+	if flowErr == "" && IsJARMResponseMode(flow.ResponseMode) {
+		// The sign-in asked for a signed answer: an unsigned one is refused,
+		// so that nobody can strip the signature off.
+		signed := query.Get("response")
+		if signed == "" {
+			http.Error(rw, "the authorization response is not signed, and this sign-in asked for a signed one (response mode "+flow.ResponseMode+")", http.StatusBadRequest)
+			return
+		}
+		answer, err := w.client.Auth.VerifyAuthorizationResponse(req.Context(), signed, AuthorizationResponseOptions{
+			ClientID: w.cfg.ClientID, ExpectedState: flow.State,
+		})
+		if err != nil {
+			http.Error(rw, "the authorization response could not be verified: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if answer.Error != "" {
+			http.Error(rw, answer.Error+": "+answer.ErrorDescription, http.StatusBadRequest)
+			return
+		}
+		code, state = answer.Code, answer.State
+	} else {
+		if errCode := query.Get("error"); errCode != "" {
+			http.Error(rw, errCode+": "+query.Get("error_description"), http.StatusBadRequest)
+			return
+		}
+		code, state = query.Get("code"), query.Get("state")
+		if flowErr != "" && query.Get("response") != "" {
+			http.Error(rw, flowErr, http.StatusBadRequest)
+			return
+		}
+		if code == "" || state == "" {
+			http.Error(rw, "missing code or state", http.StatusBadRequest)
+			return
+		}
+		if flowErr != "" {
+			http.Error(rw, flowErr, http.StatusBadRequest)
+			return
+		}
 	}
 	// Constant-time-ish comparison is unnecessary here: the state is a
 	// random value the attacker would have to guess in one shot, and a
@@ -378,13 +499,13 @@ func (w *WebAuth) handleCallback(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	token, err := w.client.Auth.ExchangeCode(req.Context(), ExchangeCodeParams{
-		Code:         code,
-		RedirectURI:  flow.RedirectURI,
-		ClientID:     w.cfg.ClientID,
-		ClientSecret: w.cfg.ClientSecret,
-		CodeVerifier: flow.Verifier,
-	})
+	exchange := ExchangeCodeParams{Code: code, RedirectURI: flow.RedirectURI, CodeVerifier: flow.Verifier}
+	if w.cfg.ClientAuth != nil {
+		exchange.ClientAuth = w.cfg.ClientAuth
+	} else {
+		exchange.ClientID, exchange.ClientSecret = w.cfg.ClientID, w.cfg.ClientSecret
+	}
+	token, err := w.client.Auth.ExchangeCode(req.Context(), exchange)
 	if err != nil {
 		http.Error(rw, "token exchange failed: "+err.Error(), http.StatusBadGateway)
 		return
@@ -419,12 +540,13 @@ func (w *WebAuth) handleLogout(rw http.ResponseWriter, req *http.Request) {
 	// Best-effort server-side revocation before dropping local state: a
 	// failure here must not strand the user in a session they asked to end.
 	if signedIn && tokens.RefreshToken != "" {
-		_ = w.client.Auth.Revoke(req.Context(), RevokeParams{
-			Token:         tokens.RefreshToken,
-			TokenTypeHint: "refresh_token",
-			ClientID:      w.cfg.ClientID,
-			ClientSecret:  w.cfg.ClientSecret,
-		})
+		revoke := RevokeParams{Token: tokens.RefreshToken, TokenTypeHint: "refresh_token"}
+		if w.cfg.ClientAuth != nil {
+			revoke.ClientAuth = w.cfg.ClientAuth
+		} else {
+			revoke.ClientID, revoke.ClientSecret = w.cfg.ClientID, w.cfg.ClientSecret
+		}
+		_ = w.client.Auth.Revoke(req.Context(), revoke)
 	}
 
 	delete(session.Values, sessionKeyUser)
@@ -590,11 +712,13 @@ func (w *WebAuth) RefreshSession(rw http.ResponseWriter, req *http.Request) (boo
 		return false, nil
 	}
 
-	refreshed, err := w.client.Auth.RefreshToken(req.Context(), RefreshTokenParams{
-		RefreshToken: tokens.RefreshToken,
-		ClientID:     w.cfg.ClientID,
-		ClientSecret: w.cfg.ClientSecret,
-	})
+	refresh := RefreshTokenParams{RefreshToken: tokens.RefreshToken}
+	if w.cfg.ClientAuth != nil {
+		refresh.ClientAuth = w.cfg.ClientAuth
+	} else {
+		refresh.ClientID, refresh.ClientSecret = w.cfg.ClientID, w.cfg.ClientSecret
+	}
+	refreshed, err := w.client.Auth.RefreshToken(req.Context(), refresh)
 	if err != nil {
 		return false, err
 	}
@@ -602,6 +726,11 @@ func (w *WebAuth) RefreshSession(rw http.ResponseWriter, req *http.Request) (boo
 	updated := tokensFromResponse(refreshed)
 	if updated.RefreshToken == "" {
 		updated.RefreshToken = tokens.RefreshToken // not rotated
+	}
+	if updated.IDToken == "" {
+		// LumoAuth sends no ID token on a refresh; keep the earlier one for
+		// the id_token_hint of the logout (an expired hint is accepted).
+		updated.IDToken = tokens.IDToken
 	}
 
 	session := w.session(req)
@@ -635,6 +764,8 @@ type flowState struct {
 	State       string `json:"s"`
 	RedirectURI string `json:"r"`
 	ReturnTo    string `json:"t"`
+	// ResponseMode is the response mode that the sign-in asked for.
+	ResponseMode string `json:"m,omitempty"`
 }
 
 func userFromInfo(info *UserInfo) User {

@@ -54,6 +54,17 @@ const (
 	RouteOAuthUserInfo  = "oauth.userinfo"
 	RouteOAuthLogout    = "oauth.logout"
 	RouteOAuthLoginJSON = "oauth.loginJson"
+	// Device authorization grant (RFC 8628).
+	RouteOAuthDeviceAuthorization = "oauth.deviceAuthorization"
+	// Pushed authorization requests (RFC 9126).
+	RouteOAuthPAR = "oauth.par"
+	// OpenID CIBA, backchannel authentication request.
+	RouteOAuthBackchannelAuthorize = "oauth.backchannelAuthorize"
+	// Token introspection (RFC 7662).
+	RouteOAuthIntrospect = "oauth.introspect"
+	// Dynamic client registration (RFC 7591) and its read (RFC 7592).
+	RouteOAuthRegisterClient         = "oauth.registerClient"
+	RouteOAuthGetClientConfiguration = "oauth.getClientConfiguration"
 
 	// ── Web (HTML) routes used by identifier-first sign-in ────────────
 	RouteWebCheckEmail = "web.checkEmail"
@@ -66,6 +77,9 @@ const (
 	RouteAgentsMe               = "agents.me"
 	RouteAgentsRegister         = "agents.register"
 	RouteAgentsReportUsage      = "agents.reportUsage"
+	// Token vault: the agent's outbound connections and their tokens.
+	RouteAgentsListConnections    = "agents.listConnections"
+	RouteAgentsGetConnectionToken = "agents.getConnectionToken"
 
 	// ── MCP (per-tool checks asked by an MCP server) ──────────────────
 	RouteMcpAuthorizeTool = "mcp.authorizeTool"
@@ -149,6 +163,15 @@ var Routes = map[string]Route{
 	RouteOAuthLogout:    {"GET", orgBase + "/oauth/logout"},
 	// JSON credential login used by identifier-first sign-in.
 	RouteOAuthLoginJSON: {"POST", orgBase + "/oauth/login/json"},
+	// Form-encoded OAuth endpoints; the client authenticates in the request.
+	RouteOAuthDeviceAuthorization:  {"POST", orgBase + "/oauth/device_authorization"},
+	RouteOAuthPAR:                  {"POST", orgBase + "/oauth/par"},
+	RouteOAuthBackchannelAuthorize: {"POST", orgBase + "/oauth/bc-authorize"},
+	RouteOAuthIntrospect:           {"POST", orgBase + "/oauth/introspect"},
+	// JSON; an initial access token or an API key authorizes a registration,
+	// the registration access token the read.
+	RouteOAuthRegisterClient:         {"POST", orgBase + "/connect/register"},
+	RouteOAuthGetClientConfiguration: {"GET", orgBase + "/connect/register/{clientId}"},
 
 	// ── Sign-in from the application's own form (JSON API) ───────────
 	RouteWebCheckEmail: {"POST", "/orgs/{orgId}/api/v1/oauth/check-email"},
@@ -162,6 +185,9 @@ var Routes = map[string]Route{
 	RouteAgentsMe:               {"GET", orgBase + "/agents/me"},
 	RouteAgentsRegister:         {"POST", orgBase + "/agents/register"},
 	RouteAgentsReportUsage:      {"POST", orgBase + "/agents/me/usage"},
+	// Token vault, with the agent's own token.
+	RouteAgentsListConnections:    {"GET", orgBase + "/agents/me/connections"},
+	RouteAgentsGetConnectionToken: {"POST", orgBase + "/agents/me/connections/{connectionId}/token"},
 
 	// ── MCP ───────────────────────────────────────────────────────────
 	RouteMcpAuthorizeTool: {"POST", orgBase + "/mcp/servers/{serverId}/tools/authorize"},

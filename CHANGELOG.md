@@ -4,6 +4,51 @@ Release notes of published versions are in [release-notes/](release-notes/).
 
 ## Unreleased
 
+- **New:** device authorization grant (RFC 8628): `Auth.DeviceAuthorization` and
+  `Auth.PollDeviceToken`. The poll waits the server's interval, adds 5 seconds on `slow_down`,
+  and ends with an error that matches `ErrApprovalDenied` (`access_denied`) or
+  `ErrApprovalTimeout` (`expired_token`, or the deadline).
+- **New:** OpenID CIBA for an application (poll mode): `Auth.BackchannelAuthorize` and
+  `Auth.PollBackchannelToken`, with the same polling rules and errors.
+- **New:** pushed authorization requests (RFC 9126): `Auth.PushAuthorizationRequest`, and
+  `AuthorizationURLParams.RequestURI` for a redirect with only `client_id` and `request_uri`.
+  `WebConfig.UsePAR` makes the web sign-in push its requests.
+- **New:** signed request objects (JAR, RFC 9101): `Auth.CreateRequestObject`, sent by PAR or as
+  `AuthorizationURLParams.Request`. Signed answers (JARM): `Auth.VerifyAuthorizationResponse`.
+  `WebConfig.ResponseMode` (`"jwt"`, `"query.jwt"`) makes the web callback verify the signed
+  answer and refuse an unsigned one.
+- **New:** `WebConfig.ClientAuth` (private_key_jwt with an `AssertionSigner`, or attestation),
+  `WebConfig.RequestObjectSigner` (JAR) and `WebConfig.DPoP` (DPoP-bound tokens): with `UsePAR`
+  and `ResponseMode: "jwt"`, a FAPI 2 web app signs in through `WebAuth` end to end. The pushed
+  request, the code exchange, the refresh and the revocation at logout authenticate with a new
+  assertion each; UserInfo and `ClientForRequest` present bound tokens with a proof.
+  `RevokeParams.ClientAuth` is new too.
+- **Fixed:** `WebAuth.RefreshSession` keeps the session's ID token when the refresh answer has
+  none (LumoAuth sends none), so `/auth/logout` still sends `id_token_hint` and returns to
+  `PostLogoutRedirect` without asking the person to confirm.
+- **New:** `AuthorizationURLParams` has `Nonce`, `ResponseMode` and `Resource`.
+- **New:** `ClientAuth` for the OAuth calls: a secret (post or Basic), `private_key_jwt` with an
+  `AssertionSigner` (a new assertion per request), or attestation-based client authentication
+  (`ClientAttestation`; `Auth.ClientAttestationHeaders` builds the two headers).
+  `ExchangeCodeParams` and `RefreshTokenParams` take one too, for applications that
+  authenticate with a key (FAPI 2).
+- **New:** token introspection (RFC 7662): `Auth.Introspect`; an inactive token is a result.
+- **New:** dynamic client registration: `Auth.RegisterClient` (RFC 7591, with an initial access
+  token or the client's API key) and `Auth.GetClientConfiguration` (RFC 7592).
+- **New:** the agent token vault: `Agent.ListConnections` and `Agent.GetConnectionToken` (also on
+  `Agents`). A `ConnectionToken` never prints its token.
+- **New:** `AskWithOptions` and `IsAllowedWithOptions` send a W3C `traceparent` with the Ask call.
+- **New:** `VerifyJitToken` verifies a JIT approval token in an MCP server or API, with the
+  rules of the other LumoAuth SDKs, and checks that it belongs to the caller.
+- **New:** `NewMCPTransport`: an `http.RoundTripper` for the official MCP Go SDK that adds the
+  agent's MCP token (renewed before it expires, DPoP when the agent has a signer) and reads the
+  protected resource metadata of a 401 once.
+- **Changed:** an OAuth error code keeps its class whatever the status: `invalid_client` matches
+  `ErrAuthentication` (LumoAuth answers 401; 400 before), and `unauthorized_client` and
+  `access_denied` match `ErrPermissionDenied` (LumoAuth answers 400; 403 before). A
+  `budget_exceeded` answer matches `ErrRateLimited` at any status. `StatusCode` and
+  `ErrorCode` are unchanged.
+
 - **New:** a delegation's consent goes through an application of your organization:
   `NewDelegationChainForApplication(agent, DelegationApplication{ClientID, ClientSecret,
   RedirectURI, OfflineAccess})`. `ConsentURL` builds the sign-in of that application with PKCE
