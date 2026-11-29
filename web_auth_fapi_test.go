@@ -222,6 +222,7 @@ func TestWebAuthFAPIEndToEnd(t *testing.T) {
 
 	// Logout: the refresh token is revoked with an assertion.
 	logout := httptest.NewRequest(http.MethodGet, "http://app.example.com/auth/logout", nil)
+	logout.Header.Set("Sec-Fetch-Site", "same-origin") // a link of the app itself
 	for _, cookie := range session {
 		logout.AddCookie(cookie)
 	}

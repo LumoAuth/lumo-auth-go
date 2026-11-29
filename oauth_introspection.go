@@ -44,6 +44,9 @@ type TokenIntrospection struct {
 	Act *ActorClaim `json:"act,omitempty"`
 	// Confirmation is the key binding of a DPoP-bound token (cnf.jkt).
 	Confirmation *TokenConfirmation `json:"cnf,omitempty"`
+	// AuthorizationDetails are the token's fine-grained permissions
+	// (RFC 9396), when it has some.
+	AuthorizationDetails []map[string]any `json:"authorization_details,omitempty"`
 
 	// Raw is the complete answer, including members not modelled above.
 	Raw map[string]any `json:"-"`

@@ -198,6 +198,7 @@ func TestWebAuthSessionShrinksAndLogoutRemovesEveryChunk(t *testing.T) {
 
 	// Logout expires the session cookie and every chunk.
 	logout := httptest.NewRequest(http.MethodGet, "http://app.example.com/auth/logout", nil)
+	logout.Header.Set("Sec-Fetch-Site", "same-origin") // a link of the app itself
 	for _, cookie := range cookies {
 		logout.AddCookie(cookie)
 	}

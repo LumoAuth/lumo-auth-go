@@ -51,6 +51,10 @@ type AccessTokenClaims struct {
 	Confirmation *TokenConfirmation `json:"cnf,omitempty"`
 	// TokenUse marks special-purpose tokens. "test" tokens are refused.
 	TokenUse string `json:"token_use,omitempty"`
+	// AuthorizationDetails are the token's fine-grained permissions
+	// (RFC 9396 authorization_details), when it has some. Members that the
+	// SDK does not model are kept.
+	AuthorizationDetails []map[string]any `json:"authorization_details,omitempty"`
 
 	// Raw is every claim in the token, including ones not modelled above.
 	Raw map[string]any `json:"-"`

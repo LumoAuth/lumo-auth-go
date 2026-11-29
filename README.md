@@ -559,6 +559,21 @@ The router handles three paths:
   Without that registration, the user lands on LumoAuth's own sign-out page. Set
   `LocalLogout: true` to end only your app's session.
 
+Another site must not be able to sign the user out (logout CSRF), so `/auth/logout` checks where
+a request comes from:
+
+- A **GET** signs out at once when the browser says that it did not come from another site:
+  `Sec-Fetch-Site` is `same-origin` (a link or button of your app) or `none` (a typed address, a
+  bookmark). Otherwise, also without that header, it answers with a small page that asks "Do
+  you want to sign out?" and changes nothing. Its button POSTs to the same route.
+- A **POST** signs out when its `Origin` is your app's own origin, or, without an `Origin` (or
+  with `Origin: null`), when `Sec-Fetch-Site` is `same-origin`. Anything else gets 403.
+- Other methods get 405.
+
+A sign-out link in your app keeps working unchanged. To let pages of another origin that you
+trust POST a sign-out, list it in `LogoutAllowedOrigins`. LumoAuth's own end-session endpoint is
+not affected.
+
 `Router()` returns a plain `http.Handler`, so you can mount it in chi, gorilla/mux or
 `net/http`. To mount the handlers one by one, use `LoginHandler`, `CallbackHandler` and
 `LogoutHandler`.
@@ -577,6 +592,8 @@ The router handles three paths:
 | `Scope` | The scopes to request, separated by spaces | `openid profile email` |
 | `PostLoginRedirect`, `PostLogoutRedirect` | The pages that users go to after sign-in and sign-out. Register the absolute address of `PostLogoutRedirect` as a post-logout redirect URI. | `/` |
 | `LocalLogout` | `/auth/logout` ends only your app's session and leaves the user signed in at LumoAuth | off |
+| `LogoutAllowedOrigins` | Other origins (for example `https://portal.example.com`) whose POST to `/auth/logout` signs the user out. A GET from another site still gets the confirmation page. | your app's origin only |
+| `AuthorizationDetails` | Fine-grained permissions to ask for at each sign-in (RFC 9396): a list of objects, each with a `type`. What LumoAuth granted is in `SessionTokens.AuthorizationDetails`. | none |
 | `CookieName` | The name of the session cookie | `lumo_session` |
 | `CookieSecure` | The `Secure` flag of the cookie. `nil` means true. | true |
 | `SessionMaxAge` | The longest lifetime of the session cookie | 30 days |
@@ -722,6 +739,43 @@ forAPI, err := client.Auth.ClientCredentialsWithParams(ctx, lumoauth.ClientCrede
 ```
 
 Set `AccessType: "offline"` on `AuthorizationURLParams` to ask for a refresh token.
+
+#### Ask for fine-grained permissions (authorization_details)
+
+A rich authorization request (RFC 9396) asks for exactly what the person approves, for example
+one payment:
+
+```go
+details := []map[string]any{{
+    "type":             "payment_initiation",
+    "actions":          []string{"initiate"},
+    "instructedAmount": map[string]any{"currency": "EUR", "amount": "123.50"},
+}}
+url, err := client.Auth.AuthorizationURL(lumoauth.AuthorizationURLParams{
+    ClientID: clientID, RedirectURI: redirectURI, State: state, CodeChallenge: challenge,
+    AuthorizationDetails: details,
+})
+// tokens.AuthorizationDetails holds what LumoAuth granted.
+
+// Later, a token for a part of the grant only:
+fresh, err := client.Auth.RefreshToken(ctx, lumoauth.RefreshTokenParams{
+    RefreshToken: tokens.RefreshToken, ClientID: clientID,
+    AuthorizationDetails: []map[string]any{{"type": "payment_initiation", "actions": []string{"status"}}},
+})
+```
+
+In `RefreshTokenParams` and `ExchangeCodeParams`, `AuthorizationDetails` asks for a part of the
+grant: `nil` sends nothing (the token gets the whole grant), an empty list sends `[]` (none),
+and a wider request is an `*APIError` with the code `invalid_authorization_details`, as is a
+refused request at PAR or the device authorization endpoint. At the authorization endpoint the
+refusal comes back in the callback (`WebAuth` answers it with a 400 page).
+
+`AuthorizationDetails` works the same in `PushAuthorizationRequest`, `CreateRequestObject` (as a
+JSON array claim), `DeviceAuthorizationParams` and `WebConfig`. The SDK sends it as a JSON string
+and checks only that each entry is an object with a non-empty `type`; LumoAuth checks the types
+and their members. `TokenResponse`, `SessionTokens`, `TokenIntrospection` and the
+`AccessTokenClaims` of `VerifyAccessToken` have an `AuthorizationDetails` field, with members
+that the SDK does not model kept as they are.
 
 #### How your application authenticates
 

@@ -85,6 +85,9 @@ type DeviceAuthorizationParams struct {
 	// Resource is the RFC 8707 resource indicator: the absolute URL of the
 	// API that the token is for.
 	Resource string
+	// AuthorizationDetails asks for fine-grained permissions (RFC 9396);
+	// see AuthorizationURLParams.AuthorizationDetails.
+	AuthorizationDetails []map[string]any
 }
 
 // DeviceAuthorizationResponse is the answer of the device authorization
@@ -126,6 +129,14 @@ func (r *AuthResource) DeviceAuthorization(ctx context.Context, params DeviceAut
 	if err := validateScopeTokens(params.Scopes); err != nil {
 		return nil, err
 	}
+	var details string
+	if len(params.AuthorizationDetails) > 0 {
+		encoded, err := encodeAuthorizationDetails(params.AuthorizationDetails)
+		if err != nil {
+			return nil, err
+		}
+		details = encoded
+	}
 	var answer DeviceAuthorizationResponse
 	err := r.postOAuthForm(ctx, RouteOAuthDeviceAuthorization, func() (url.Values, map[string]string, error) {
 		form := url.Values{}
@@ -135,6 +146,7 @@ func (r *AuthResource) DeviceAuthorization(ctx context.Context, params DeviceAut
 		if params.Resource != "" {
 			form.Set("resource", params.Resource)
 		}
+		setIfNotEmpty(form, "authorization_details", details)
 		headers, err := r.clientAuthForm(form, params.ClientAuth, false)
 		return form, headers, err
 	}, false, &answer)

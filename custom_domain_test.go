@@ -1035,6 +1035,7 @@ func TestCustomDomainWebAuth(t *testing.T) {
 	// Sign-out revokes the refresh token on the domain.
 	paths = nil
 	logoutRequest := httptest.NewRequest(http.MethodGet, "http://app.example.com/auth/logout", nil)
+	logoutRequest.Header.Set("Sec-Fetch-Site", "same-origin") // a link of the app itself
 	for _, cookie := range cookies {
 		logoutRequest.AddCookie(cookie)
 	}

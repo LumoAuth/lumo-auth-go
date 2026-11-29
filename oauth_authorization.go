@@ -189,6 +189,10 @@ func (r *AuthResource) CreateRequestObject(params AuthorizationURLParams, opts R
 	for key := range query {
 		claims[key] = query.Get(key)
 	}
+	if len(params.AuthorizationDetails) > 0 {
+		// Inside a request object the member is a JSON array, not text.
+		claims["authorization_details"] = params.AuthorizationDetails
+	}
 	now := opts.Signer.now().Unix()
 	claims["iss"] = params.ClientID
 	claims["aud"] = issuer

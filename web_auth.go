@@ -52,6 +52,10 @@ type WebConfig struct {
 	// Scope is the space-separated scope list.
 	// Defaults to "openid profile email".
 	Scope string
+	// AuthorizationDetails asks for fine-grained permissions (RFC 9396) at
+	// each sign-in; see AuthorizationURLParams.AuthorizationDetails. What
+	// LumoAuth granted is in SessionTokens.AuthorizationDetails.
+	AuthorizationDetails []map[string]any
 	// PostLoginRedirect is where users land after signing in.
 	// Defaults to "/".
 	PostLoginRedirect string
@@ -61,6 +65,11 @@ type WebConfig struct {
 	// origin, and the absolute address must be registered on the client as
 	// a post-logout redirect URI.
 	PostLogoutRedirect string
+	// LogoutAllowedOrigins lists other origins (for example
+	// "https://portal.example.com") whose POST to the logout route signs the
+	// user out too. Empty (the default) means this app's own origin only. A
+	// GET from another site always gets the confirmation page first.
+	LogoutAllowedOrigins []string
 	// LocalLogout makes the logout route end only this app's session: the
 	// user stays signed in at LumoAuth, and the next sign-in needs no
 	// password. False (the default) also ends the LumoAuth session through
@@ -147,6 +156,9 @@ type SessionTokens struct {
 	TokenType    string    `json:"token_type,omitempty"`
 	ExpiresAt    time.Time `json:"expires_at,omitempty"`
 	Scope        string    `json:"scope,omitempty"`
+	// AuthorizationDetails are the fine-grained permissions (RFC 9396) that
+	// LumoAuth granted at sign-in (WebConfig.AuthorizationDetails).
+	AuthorizationDetails []map[string]any `json:"authorization_details,omitempty"`
 }
 
 // Expired reports whether the access token has passed its expiry. Tokens
@@ -204,6 +216,17 @@ func NewWebAuth(cfg WebConfig) (*WebAuth, error) {
 			return nil, NewConfigError("ClientAuth: " + err.Error())
 		}
 		cfg.ClientAuth = &auth
+	}
+	if err := validateAuthorizationDetails(cfg.AuthorizationDetails); err != nil {
+		return nil, NewConfigError(err.Error())
+	}
+	for i, allowed := range cfg.LogoutAllowedOrigins {
+		origin, ok := originOf(allowed)
+		parsed, _ := url.Parse(allowed)
+		if !ok || (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return nil, configErrorf("LogoutAllowedOrigins: %q is not an origin such as \"https://portal.example.com\"", allowed)
+		}
+		cfg.LogoutAllowedOrigins[i] = origin
 	}
 	if cfg.RequestObjectSigner != nil && !requestObjectAlgorithms[cfg.RequestObjectSigner.Algorithm()] {
 		return nil, configErrorf("RequestObjectSigner signs with %s, which LumoAuth does not accept for request objects: use RS256–RS512, PS256–PS512 or ES256–ES512", cfg.RequestObjectSigner.Algorithm())
@@ -372,6 +395,13 @@ func (w *WebAuth) CallbackHandler() http.HandlerFunc { return w.handleCallback }
 // LogoutHandler ends the session: it revokes the refresh token, clears the
 // local session and, unless LocalLogout is set, sends the browser to
 // LumoAuth's end-session endpoint, which returns it to PostLogoutRedirect.
+//
+// Another site cannot sign the user out: a GET signs out at once only when
+// the browser's Sec-Fetch-Site is same-origin or none (a link of this app, a
+// typed address); otherwise it answers with a page that asks first and
+// posts to the same route. A POST signs out when its Origin is this app's
+// origin (or one of LogoutAllowedOrigins), or, without an Origin, when
+// Sec-Fetch-Site is same-origin; anything else gets 403.
 func (w *WebAuth) LogoutHandler() http.HandlerFunc { return w.handleLogout }
 
 // ── Route handlers ────────────────────────────────────────────────────
@@ -405,12 +435,13 @@ func (w *WebAuth) handleLogin(rw http.ResponseWriter, req *http.Request) {
 	}
 
 	params := AuthorizationURLParams{
-		ClientID:            w.cfg.ClientID,
-		RedirectURI:         redirectURI,
-		Scope:               w.cfg.Scope,
-		State:               state,
-		CodeChallenge:       challenge,
-		CodeChallengeMethod: "S256",
+		ClientID:             w.cfg.ClientID,
+		RedirectURI:          redirectURI,
+		Scope:                w.cfg.Scope,
+		State:                state,
+		CodeChallenge:        challenge,
+		CodeChallengeMethod:  "S256",
+		AuthorizationDetails: w.cfg.AuthorizationDetails,
 	}
 	if w.cfg.ResponseMode != "query" {
 		params.ResponseMode = w.cfg.ResponseMode
@@ -529,6 +560,31 @@ func (w *WebAuth) handleCallback(rw http.ResponseWriter, req *http.Request) {
 }
 
 func (w *WebAuth) handleLogout(rw http.ResponseWriter, req *http.Request) {
+	// Another site can send the browser here (logout CSRF): a GET signs out
+	// at once only when the browser says that it did not come from another
+	// site, and a POST only from this app's own origin.
+	redirectStatus := http.StatusFound
+	switch req.Method {
+	case http.MethodGet:
+		if site := req.Header.Get("Sec-Fetch-Site"); site != "same-origin" && site != "none" {
+			writeLogoutConfirmation(rw)
+			return
+		}
+	case http.MethodHead:
+		writeLogoutConfirmation(rw)
+		return
+	case http.MethodPost:
+		if !w.logoutPostAllowed(req) {
+			http.Error(rw, "sign-out refused: the request does not come from this app", http.StatusForbidden)
+			return
+		}
+		redirectStatus = http.StatusSeeOther
+	default:
+		rw.Header().Set("Allow", "GET, POST")
+		http.Error(rw, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
 	session := w.session(req)
 
 	var tokens SessionTokens
@@ -561,7 +617,7 @@ func (w *WebAuth) handleLogout(rw http.ResponseWriter, req *http.Request) {
 	// End the LumoAuth session too, or the next sign-in needs no password.
 	// A visitor who was not signed in has nothing to end there.
 	if w.cfg.LocalLogout || !signedIn {
-		http.Redirect(rw, req, w.cfg.PostLogoutRedirect, http.StatusFound)
+		http.Redirect(rw, req, w.cfg.PostLogoutRedirect, redirectStatus)
 		return
 	}
 	endSession, err := w.client.Auth.EndSessionURL(EndSessionURLParams{
@@ -572,10 +628,82 @@ func (w *WebAuth) handleLogout(rw http.ResponseWriter, req *http.Request) {
 		PostLogoutRedirectURI: w.postLogoutRedirectURI(req),
 	})
 	if err != nil {
-		http.Redirect(rw, req, w.cfg.PostLogoutRedirect, http.StatusFound)
+		http.Redirect(rw, req, w.cfg.PostLogoutRedirect, redirectStatus)
 		return
 	}
-	http.Redirect(rw, req, endSession, http.StatusFound)
+	http.Redirect(rw, req, endSession, redirectStatus)
+}
+
+// logoutPostAllowed reports whether a POST to the logout route comes from
+// this app: its Origin is the app's own origin (or one of
+// LogoutAllowedOrigins), or, without an Origin (or with Origin: null), the
+// browser marks the request as same-origin.
+func (w *WebAuth) logoutPostAllowed(req *http.Request) bool {
+	origin := req.Header.Get("Origin")
+	// A page with Referrer-Policy no-referrer makes the browser send
+	// Origin: null; Sec-Fetch-Site, which no page can set, then decides.
+	if origin == "" || origin == "null" {
+		return req.Header.Get("Sec-Fetch-Site") == "same-origin"
+	}
+	got, ok := originOf(origin)
+	if !ok {
+		return false
+	}
+	if own, ok := originOf(absoluteURL(req, "/")); ok && got == own {
+		return true
+	}
+	for _, allowed := range w.cfg.LogoutAllowedOrigins {
+		if got == allowed {
+			return true
+		}
+	}
+	return false
+}
+
+// originOf is scheme://host[:port] of an http(s) URL, in lower case and
+// without a default port; ok is false for anything else ("null" too).
+func originOf(raw string) (string, bool) {
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
+		return "", false
+	}
+	return strings.ToLower(parsed.Scheme) + "://" + canonicalHost(parsed), true
+}
+
+// logoutConfirmationPage asks before a sign-out that another site may have
+// started. It posts to the address that showed it.
+const logoutConfirmationPage = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign out</title>
+</head>
+<body>
+<main>
+<p>Do you want to sign out?</p>
+<form method="post"><button type="submit">Sign out</button></form>
+</main>
+</body>
+</html>
+`
+
+// writeLogoutConfirmation answers with the confirmation page. It changes
+// nothing: no cookie, no revocation, no redirect.
+func writeLogoutConfirmation(rw http.ResponseWriter) {
+	h := rw.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	// same-origin, not no-referrer: with no-referrer the browser sends the
+	// button's POST with Origin: null.
+	h.Set("Referrer-Policy", "same-origin")
+	// No form-action: the sign-out redirects on to LumoAuth's end-session
+	// endpoint, which a form-action of this page would block.
+	h.Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+	rw.WriteHeader(http.StatusOK)
+	_, _ = rw.Write([]byte(logoutConfirmationPage))
 }
 
 // postLogoutRedirectURI is PostLogoutRedirect as an absolute URL: as
@@ -787,6 +915,8 @@ func tokensFromResponse(token *TokenResponse) SessionTokens {
 		IDToken:      token.IDToken,
 		TokenType:    token.TokenType,
 		Scope:        token.Scope,
+		// What LumoAuth granted, as it said; a refresh answer replaces it.
+		AuthorizationDetails: token.AuthorizationDetails,
 	}
 	if token.ExpiresIn > 0 {
 		tokens.ExpiresAt = time.Now().Add(time.Duration(token.ExpiresIn) * time.Second)

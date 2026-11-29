@@ -241,6 +241,10 @@ type TokenResponse struct {
 	ExpiresIn       int    `json:"expires_in,omitempty"`
 	Scope           string `json:"scope,omitempty"`
 	IssuedTokenType string `json:"issued_token_type,omitempty"`
+	// AuthorizationDetails are the fine-grained permissions (RFC 9396) that
+	// LumoAuth granted, when the request asked for some. Members that the
+	// SDK does not model are kept.
+	AuthorizationDetails []map[string]any `json:"authorization_details,omitempty"`
 }
 
 // Scopes splits the space-separated Scope field.

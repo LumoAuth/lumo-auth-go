@@ -74,6 +74,12 @@ type AuthorizationURLParams struct {
 	Resource string
 	// Extra adds arbitrary query parameters.
 	Extra map[string]string
+	// AuthorizationDetails asks for fine-grained permissions (RFC 9396):
+	// a list of objects, each with a non-empty "type", for example
+	// {"type": "payment_initiation", "actions": ["initiate"], "instructedAmount": …}.
+	// It is sent as a JSON string, and as a JSON array claim in a request
+	// object. LumoAuth checks the types; the SDK checks only the shape.
+	AuthorizationDetails []map[string]any
 
 	// RequestURI is the request_uri of a pushed authorization request
 	// (PushAuthorizationRequest). The URL then carries only client_id and
@@ -127,7 +133,7 @@ func (r *AuthResource) AuthorizationURL(params AuthorizationURLParams) (string, 
 func (p AuthorizationURLParams) hasRequestParameters() bool {
 	return p.RedirectURI != "" || p.Scope != "" || p.State != "" || p.Nonce != "" || p.ResponseType != "" ||
 		p.ResponseMode != "" || p.CodeChallenge != "" || p.CodeChallengeMethod != "" || p.Prompt != "" ||
-		p.AccessType != "" || p.Resource != "" || len(p.Extra) > 0
+		p.AccessType != "" || p.Resource != "" || len(p.Extra) > 0 || len(p.AuthorizationDetails) > 0
 }
 
 // authorizationParameters is the parameter set of an authorization request:
@@ -171,6 +177,13 @@ func authorizationParameters(params AuthorizationURLParams) (url.Values, error) 
 	setIfNotEmpty(query, "prompt", params.Prompt)
 	setIfNotEmpty(query, "access_type", params.AccessType)
 	setIfNotEmpty(query, "resource", params.Resource)
+	if len(params.AuthorizationDetails) > 0 {
+		details, err := encodeAuthorizationDetails(params.AuthorizationDetails)
+		if err != nil {
+			return nil, err
+		}
+		query.Set("authorization_details", details)
+	}
 	for key, value := range params.Extra {
 		query.Set(key, value)
 	}
@@ -194,6 +207,11 @@ type ExchangeCodeParams struct {
 	// ClientSecret (leave those empty): private_key_jwt with an
 	// AssertionSigner, attestation, HTTP Basic. FAPI applications need it.
 	ClientAuth *ClientAuth
+	// AuthorizationDetails asks for a part of the granted fine-grained
+	// permissions (RFC 9396). nil sends nothing: the token gets the whole
+	// grant. An empty, non-nil list sends [] (none). A wider request is
+	// refused with invalid_authorization_details.
+	AuthorizationDetails []map[string]any
 }
 
 // ExchangeCode trades an authorization code for tokens.
@@ -207,6 +225,9 @@ func (r *AuthResource) ExchangeCode(ctx context.Context, params ExchangeCodePara
 	form.Set("redirect_uri", params.RedirectURI)
 	if params.CodeVerifier != "" {
 		form.Set("code_verifier", params.CodeVerifier)
+	}
+	if err := setTokenRequestDetails(form, params.AuthorizationDetails); err != nil {
+		return nil, err
 	}
 	if params.ClientAuth != nil {
 		return r.tokenRequestWithClientAuth(ctx, form, params.ClientID, params.ClientSecret, *params.ClientAuth)
@@ -252,6 +273,9 @@ type RefreshTokenParams struct {
 	// ClientAuth, when set, authenticates the client instead of ClientID and
 	// ClientSecret (leave those empty); see ExchangeCodeParams.ClientAuth.
 	ClientAuth *ClientAuth
+	// AuthorizationDetails asks for a part of the granted fine-grained
+	// permissions; see ExchangeCodeParams.AuthorizationDetails.
+	AuthorizationDetails []map[string]any
 }
 
 // RefreshToken exchanges a refresh token for a new access token.
@@ -265,6 +289,9 @@ func (r *AuthResource) RefreshToken(ctx context.Context, params RefreshTokenPara
 	if len(params.Scopes) > 0 {
 		form.Set("scope", joinScopes(params.Scopes))
 	}
+	if err := setTokenRequestDetails(form, params.AuthorizationDetails); err != nil {
+		return nil, err
+	}
 	if params.ClientAuth != nil {
 		return r.tokenRequestWithClientAuth(ctx, form, params.ClientID, params.ClientSecret, *params.ClientAuth)
 	}
@@ -273,6 +300,20 @@ func (r *AuthResource) RefreshToken(ctx context.Context, params RefreshTokenPara
 		form.Set("client_secret", params.ClientSecret)
 	}
 	return r.tokenRequest(ctx, form)
+}
+
+// setTokenRequestDetails adds authorization_details to a token request: nil
+// adds nothing (the whole grant), an empty list adds [] (none).
+func setTokenRequestDetails(form url.Values, details []map[string]any) error {
+	if details == nil {
+		return nil
+	}
+	encoded, err := encodeAuthorizationDetails(details)
+	if err != nil {
+		return err
+	}
+	form.Set("authorization_details", encoded)
+	return nil
 }
 
 // ClientCredentials performs the machine-to-machine client-credentials

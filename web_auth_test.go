@@ -405,6 +405,8 @@ func TestWebAuthLogout(t *testing.T) {
 	cookies := completeLogin(t, auth)
 
 	req := httptest.NewRequest(http.MethodGet, "http://app.example.com/auth/logout", nil)
+
+	req.Header.Set("Sec-Fetch-Site", "same-origin") // a link of the app itself
 	for _, cookie := range cookies {
 		req.AddCookie(cookie)
 	}
@@ -685,6 +687,8 @@ func TestWebAuthLogoutEndsTheLumoAuthSession(t *testing.T) {
 	cookies := completeLogin(t, auth)
 
 	req := httptest.NewRequest(http.MethodGet, "http://app.example.com/auth/logout", nil)
+
+	req.Header.Set("Sec-Fetch-Site", "same-origin") // a link of the app itself
 	for _, cookie := range cookies {
 		req.AddCookie(cookie)
 	}
@@ -744,6 +748,7 @@ func TestWebAuthLogoutPostLogoutAddress(t *testing.T) {
 			}
 			cookies := completeLogin(t, auth)
 			req := httptest.NewRequest(http.MethodGet, "http://app.example.com/auth/logout", nil)
+			req.Header.Set("Sec-Fetch-Site", "same-origin") // a link of the app itself
 			for _, cookie := range cookies {
 				req.AddCookie(cookie)
 			}
@@ -773,6 +778,7 @@ func TestWebAuthLocalLogoutKeepsTheLumoAuthSession(t *testing.T) {
 	}
 	cookies := completeLogin(t, auth)
 	req := httptest.NewRequest(http.MethodGet, "http://app.example.com/auth/logout", nil)
+	req.Header.Set("Sec-Fetch-Site", "same-origin") // a link of the app itself
 	for _, cookie := range cookies {
 		req.AddCookie(cookie)
 	}
@@ -787,7 +793,7 @@ func TestWebAuthLogoutWithoutASessionStaysLocal(t *testing.T) {
 	state := &webAuthServer{}
 	auth, _ := newTestWebAuth(t, state)
 	rec := httptest.NewRecorder()
-	auth.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.example.com/auth/logout", nil))
+	auth.Router().ServeHTTP(rec, logoutRequest(http.MethodGet, nil, map[string]string{"Sec-Fetch-Site": "same-origin"}))
 	if got := rec.Header().Get("Location"); got != "/" {
 		t.Errorf("Location = %q, want / for a visitor who is not signed in", got)
 	}

@@ -4,6 +4,18 @@ Release notes of published versions are in [release-notes/](release-notes/).
 
 ## Unreleased
 
+- **Changed:** `/auth/logout` of `WebAuth` checks where a request comes from (logout CSRF). A
+  GET signs out at once only when `Sec-Fetch-Site` is `same-origin` or `none`; otherwise it
+  answers with a page that asks first and POSTs to the same route. A POST signs out only from
+  the app's own origin (or `WebConfig.LogoutAllowedOrigins`), else 403. Other methods get 405.
+  Links of the app and typed addresses keep working; a client that sends no `Sec-Fetch-Site`
+  (curl, old browsers) now gets the page.
+- **New:** `AuthorizationDetails` (RFC 9396 rich authorization requests) in
+  `AuthorizationURLParams` (authorization URL, PAR, request objects), `DeviceAuthorizationParams`
+  and `WebConfig`; granted details in `TokenResponse`, `SessionTokens`, `TokenIntrospection` and
+  `AccessTokenClaims`. `RefreshTokenParams` and `ExchangeCodeParams` ask for a part of the grant
+  (`nil` = all, an empty list = none).
+
 - **New:** device authorization grant (RFC 8628): `Auth.DeviceAuthorization` and
   `Auth.PollDeviceToken`. The poll waits the server's interval, adds 5 seconds on `slow_down`,
   and ends with an error that matches `ErrApprovalDenied` (`access_denied`) or
