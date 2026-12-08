@@ -300,6 +300,13 @@ func (r *AuthResource) postOAuthForm(ctx context.Context, route string, build oa
 	if err != nil {
 		return err
 	}
+	return r.postOAuthFormTo(ctx, endpoint, build, withDPoP, request{}, out)
+}
+
+// postOAuthFormTo is postOAuthForm for an absolute endpoint URL: the DPoP
+// proof is over that URL. base carries the transport switches of the call
+// (NoCredentialHeaders, NoRedirect); its form and headers are not used.
+func (r *AuthResource) postOAuthFormTo(ctx context.Context, endpoint string, build oauthFormBuilder, withDPoP bool, base request, out any) error {
 	for attempt := 0; ; attempt++ {
 		form, headers, err := build()
 		if err != nil {
@@ -317,8 +324,9 @@ func (r *AuthResource) postOAuthForm(ctx context.Context, route string, build oa
 			}
 			reqHeaders[DPoPHeader] = proof
 		}
-		req := &request{Form: form, NoAuth: true, Headers: reqHeaders}
-		respHeaders, err := r.http.doHeaders(ctx, http.MethodPost, endpoint, req, out)
+		req := base
+		req.Form, req.NoAuth, req.Headers = form, true, reqHeaders
+		respHeaders, err := r.http.doHeaders(ctx, http.MethodPost, endpoint, &req, out)
 		if err == nil {
 			return nil
 		}

@@ -99,6 +99,14 @@ type request struct {
 	Basic *basicCredentials
 	// Timeout overrides the client default for this call.
 	Timeout time.Duration
+	// NoCredentialHeaders is for a call whose form holds its only credential
+	// (a Workload Authorization Grant). With NoAuth it also removes an
+	// Authorization or X-API-Key header that a WithHeader option put on
+	// every request.
+	NoCredentialHeaders bool
+	// NoRedirect makes a redirect answer an error instead of a second
+	// request: the body of this call must not be sent to another address.
+	NoRedirect bool
 }
 
 // basicCredentials are a client ID and a client secret for HTTP Basic.
@@ -332,7 +340,14 @@ func (c *httpClient) doRaw(ctx context.Context, method, pathOrURL string, req *r
 		return nil, err
 	}
 
-	resp, err := c.doer.Do(httpReq)
+	doer := c.doer
+	if req.NoRedirect {
+		// A copy for this one request: the client's own redirect rule stays.
+		single := *c.doer
+		single.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		doer = &single
+	}
+	resp, err := doer.Do(httpReq)
 	if err != nil {
 		return nil, newNetworkError(fmt.Sprintf("request to %s failed: %v", target, err), err)
 	}
@@ -356,6 +371,10 @@ func (c *httpClient) injectCredentials(ctx context.Context, httpReq *http.Reques
 		return nil
 	}
 	if req.NoAuth {
+		if req.NoCredentialHeaders {
+			httpReq.Header.Del("Authorization")
+			httpReq.Header.Del("X-API-Key")
+		}
 		return nil
 	}
 	if authorization := httpReq.Header.Get("Authorization"); authorization != "" {

@@ -4,6 +4,14 @@ Release notes of published versions are in [release-notes/](release-notes/).
 
 ## Unreleased
 
+- **New:** Workload Authorization Grant: `Agent.RequestWorkloadGrant(ctx, audience, scopes...)`
+  asks LumoAuth for a grant that names the agent at another authorization server, and
+  `Agent.RedeemWorkloadGrant(ctx, params)` presents it there (`TokenEndpoint`) for an access
+  token. The same calls are on `client.Auth` (`RequestWorkloadGrant`, `RedeemWorkloadGrant`).
+  New types `WorkloadGrant` (it never prints its grant), `RequestWorkloadGrantParams` and
+  `RedeemWorkloadGrantParams`, and constants `WorkloadGrantTokenType`,
+  `WorkloadGrantAssertionType`, `WorkloadGrantProfile` and `GrantTypeJWTBearer`. See
+  "Workload Authorization Grant: tokens at another authorization server" in the README.
 - **Changed:** `/auth/logout` of `WebAuth` checks where a request comes from (logout CSRF). A
   GET signs out at once only when `Sec-Fetch-Site` is `same-origin` or `none`; otherwise it
   answers with a page that asks first and POSTs to the same route. A POST signs out only from

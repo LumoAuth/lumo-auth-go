@@ -45,6 +45,7 @@ The SDK has the same namespaces and the same error codes as the [JS](../sdk-js) 
   - [Use tokens of other services (token vault)](#use-tokens-of-other-services-token-vault)
   - [Get a token for an MCP server](#get-a-token-for-an-mcp-server)
   - [Connect to an MCP server with the official MCP Go SDK](#connect-to-an-mcp-server-with-the-official-mcp-go-sdk)
+  - [Workload Authorization Grant: tokens at another authorization server](#workload-authorization-grant-tokens-at-another-authorization-server)
   - [Sign in with the workload's identity: attestation](#sign-in-with-the-workloads-identity-attestation)
   - [Bind tokens to a key with DPoP](#bind-tokens-to-a-key-with-dpop)
   - [Verify LumoAuth tokens in your MCP server](#verify-lumoauth-tokens-in-your-mcp-server)
@@ -1424,6 +1425,89 @@ The transport:
 A 403 (`insufficient_scope`) comes back unchanged: the agent's token already holds every scope
 that its capabilities cover. The transport adds no dependency to this module.
 
+### Workload Authorization Grant: tokens at another authorization server
+
+An agent often needs a token from an authorization server that is not its own, for example the
+one in front of a partner's MCP server. With a
+[Workload Authorization Grant](https://docs.lumoauth.dev/agents/workload-authorization-grant)
+the agent needs no client registration and no secret there. LumoAuth signs a short statement
+that names the agent, the grant. The other authorization server trusts your organization and
+gives the agent an access token for the grant.
+
+The agent makes two calls:
+
+```go
+agent, err := lumoauth.NewAgent(lumoauth.AgentConfig{})
+if err != nil {
+    return err
+}
+
+// 1. Ask LumoAuth for a grant for that authorization server
+grant, err := agent.RequestWorkloadGrant(ctx, "https://auth.tickets.example")
+if err != nil {
+    return err
+}
+
+// 2. Present the grant there and get an access token for one resource
+token, err := agent.RedeemWorkloadGrant(ctx, lumoauth.RedeemWorkloadGrantParams{
+    Grant:         grant,
+    Resource:      "https://tickets.example/mcp",
+    TokenEndpoint: "https://auth.tickets.example/oauth/token",
+})
+if err != nil {
+    return err
+}
+accessToken := token.AccessToken
+```
+
+Before the first call works, an administrator does two things in the portal under
+**AI Agents → Agents → Agent platforms**: lists the authorization server with the agents that get a grant
+for it, and switches **Issue grants for your own agents** on.
+
+The second argument of `RequestWorkloadGrant` is the issuer identifier of the other
+authorization server. Pass it exactly as it is listed in the portal. A trailing slash counts.
+More arguments ask for some of the scopes that are listed for that server:
+`agent.RequestWorkloadGrant(ctx, audience, "tickets:read")`. Without them the grant carries all
+of them. The call returns a `*WorkloadGrant` with `Grant`, `ExpiresIn`, `Scope` and `Audience`.
+Printing a `WorkloadGrant` with `fmt` or `log/slog` never shows the grant, so do not log `Grant`
+yourself.
+
+`RedeemWorkloadGrant` sends the grant with one `Resource`, the API or MCP server that the token
+is for. Set `Grant` to the answer of the first call, or `Assertion` to the grant as a string.
+The grant is the only credential of this call. The SDK sends no client ID, no secret and no API
+key with it. `TokenEndpoint` is the token endpoint of the other authorization server, an
+absolute URL that starts with `https://` in lower case. The SDK refuses a URL with a fragment,
+with a user name or password in it, or with white space, before it sends anything. The SDK
+sends the grant to that URL only and does not follow a redirect. Without `TokenEndpoint` the
+grant goes to the token endpoint of your own organization. The call returns a `*TokenResponse`.
+
+A grant is valid for a few minutes and works once. The answer never holds a refresh token. When
+the access token expires, request a new grant and redeem it.
+
+Three things to know:
+
+- Use the agent's normal token. LumoAuth refuses a grant request that comes with a
+  scope-narrowed agent token (`AgentConfig.Scopes`, or `agent.Authenticate(ctx, scopes...)`).
+- An agent that was created with `AgentConfig.DPoP` sends a DPoP proof with both calls, and the
+  access token is bound to the agent's key when the other server supports DPoP. Check
+  `token.TokenType` and send the token with `signer.AuthorizeRequest(req, token.AccessToken)`
+  when it is `"DPoP"`.
+- LumoAuth answers `invalid_target` when the authorization server is not listed or the agent is
+  not named for it, and `invalid_scope` for a scope that is not listed. Both are an `*APIError`
+  with that `Code` (`lumoauth.ErrorCode(err)`).
+
+On a plain client the same calls are `client.Auth.RequestWorkloadGrant(ctx, params)`, which
+takes the agent's access token in `RequestWorkloadGrantParams.SubjectToken`, and
+`client.Auth.RedeemWorkloadGrant(ctx, params)`. A client with `WithDPoP(signer)` sends a DPoP
+proof with both.
+
+**Your organization as the authorization server.** When your organization accepts the agents of
+another platform (the platform is registered under **AI Agents → Agents → Agent platforms**), an agent of
+that platform redeems its grant at your token endpoint. With this SDK that is
+`client.Auth.RedeemWorkloadGrant(ctx, params)` on a client that is configured for your
+organization, without `TokenEndpoint`. `lumoauth.New(lumoauth.WithOrgID("acme-corp"),
+lumoauth.WithoutCredential())` is enough for it.
+
 ### Sign in without a secret: private key JWT
 
 An agent registered with the **Private key JWT** identity type has no client secret. Whenever
@@ -2212,6 +2296,7 @@ API keys are not accepted on ABAC routes.
 | `ClientCredentials(ctx, id, secret, scopes...)` | The machine-to-machine grant |
 | `ClientCredentialsWithParams(ctx, params)` | The same grant with a secret or an assertion, and a `Resource` (RFC 8707) for the token's audience |
 | `TokenExchange(ctx, params)` | RFC 8693 token exchange |
+| `RequestWorkloadGrant(ctx, params)`, `RedeemWorkloadGrant(ctx, params)` | Workload Authorization Grant: asks LumoAuth for a grant that names an agent at another authorization server, and presents a grant at a token endpoint for an access token |
 | `Revoke(ctx, params)` | Revokes an access or refresh token |
 | `EndSessionURL(params)` | Builds the end-session (RP-initiated logout) URL |
 | `UserInfo(ctx, accessToken)` | The OpenID Connect UserInfo claims |
@@ -2234,6 +2319,7 @@ API keys are not accepted on ABAC routes.
 | `Register(ctx, params)` | Create or update an agent record | `admin:agents:write` on a user token; not an API key |
 | `Agent.RequireCapability`, `HasCapability`, `CheckBudget` | Guards that return errors | agent credential |
 | `Agent.MCPToken(ctx, serverID)` | A token for an MCP server | agent credential |
+| `Agent.RequestWorkloadGrant(ctx, audience, scopes...)`, `Agent.RedeemWorkloadGrant(ctx, params)` | A Workload Authorization Grant for the agent, and the access token that another authorization server gives for it | agent credential (not a token narrowed to some scopes); the grant alone for the second call |
 | `AuthorizeMcpTool(ctx, serverID, tool)`, `Agent.AuthorizeMcpTool` | May the agent run this MCP tool? A deny returns `Allowed` false | agent credential |
 | `Attest(ctx, params)`, `lumoauth.AttestWorkload(ctx, opts)` | Trades a workload's OIDC token for an agent access token | none: the workload's token is the credential |
 | `AskWithOptions`, `IsAllowedWithOptions` | `Ask` with a `traceparent` | agent credential |

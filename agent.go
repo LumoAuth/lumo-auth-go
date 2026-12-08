@@ -526,6 +526,64 @@ func (a *Agent) MCPToken(ctx context.Context, serverID string) (string, error) {
 	return a.Mcp.Token(ctx, serverID, "")
 }
 
+// RequestWorkloadGrant asks LumoAuth for a Workload Authorization Grant
+// that names this agent at another authorization server. The organization
+// lists that server under Agents › Agent platforms and names the agents
+// that get a grant for it. Present the grant at the server's token endpoint
+// to get an access token there:
+//
+//	grant, err := agent.RequestWorkloadGrant(ctx, "https://auth.tickets.example")
+//	if err != nil {
+//	    return err
+//	}
+//	token, err := agent.RedeemWorkloadGrant(ctx, lumoauth.RedeemWorkloadGrantParams{
+//	    Grant:         grant,
+//	    Resource:      "https://tickets.example/mcp",
+//	    TokenEndpoint: "https://auth.tickets.example/oauth/token",
+//	})
+//
+// audience is the issuer identifier of the other authorization server,
+// exactly as it is listed (a trailing slash counts). scopes asks for some of
+// the scopes listed for that server; without any, the grant carries all of
+// them.
+//
+// The agent signs in first when it holds no token, and sends a DPoP proof
+// when its token is bound to its key. Leave AgentConfig.Scopes empty for an
+// agent that requests grants: LumoAuth refuses a scope-narrowed agent token
+// here. A grant is valid for a few minutes and works once, so request one
+// each time a token is needed; the SDK does not keep it.
+func (a *Agent) RequestWorkloadGrant(ctx context.Context, audience string, scopes ...string) (*WorkloadGrant, error) {
+	if audience == "" {
+		return nil, NewValidationError("audience is required: the issuer identifier of the authorization server")
+	}
+	token, err := a.AccessToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// A DPoP-bound agent token is accepted only with a proof of its key; an
+	// agent whose token came back as Bearer sends none.
+	bound := a.TokenType() == DPoPTokenType
+	return a.client.Auth.requestWorkloadGrant(ctx, RequestWorkloadGrantParams{
+		SubjectToken: token,
+		Audience:     audience,
+		Scopes:       scopes,
+	}, bound)
+}
+
+// RedeemWorkloadGrant presents a Workload Authorization Grant at a token
+// endpoint and returns the access token for params.Resource: the token
+// endpoint in params.TokenEndpoint, or the one of the agent's own
+// organization when that is empty. See AuthResource.RedeemWorkloadGrant.
+//
+// The grant is the only credential of the call: the agent does not sign in
+// for it and sends no client credentials. With AgentConfig.DPoP the request
+// carries a proof and the issued token is bound to the agent's key. Check
+// TokenType in the answer, and send a "DPoP" token with
+// DPoPSigner.AuthorizeRequest.
+func (a *Agent) RedeemWorkloadGrant(ctx context.Context, params RedeemWorkloadGrantParams) (*TokenResponse, error) {
+	return a.client.Auth.RedeemWorkloadGrant(ctx, params)
+}
+
 // AuthorizeMcpTool asks whether this agent may run one tool on an MCP
 // server. serverID is the registered MCP server ID, not its URL. A deny
 // returns Allowed false and a nil error; see AgentsResource.AuthorizeMcpTool.
