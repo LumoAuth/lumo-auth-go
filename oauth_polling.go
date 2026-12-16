@@ -28,6 +28,10 @@ const (
 )
 
 // PollOptions configures PollDeviceToken and PollBackchannelToken.
+//
+// With a DPoP signer on the client (WithDPoP), each poll carries a proof and
+// the tokens are bound to its key. The API that a device token is for is
+// chosen when the request starts (DeviceAuthorizationParams.Resource).
 type PollOptions struct {
 	// ClientAuth authenticates the application at the token endpoint, as
 	// when it started the request. A public client (device flow only) sets

@@ -394,6 +394,25 @@ func TestBackchannelAuthorize(t *testing.T) {
 func TestPollBackchannelToken(t *testing.T) {
 	ctx := context.Background()
 
+	t.Run("a DPoP signer on the client binds the tokens", func(t *testing.T) {
+		signer, _ := NewDPoPSigner()
+		stub := &oauthStub{answers: []stubAnswer{oauthError(400, "authorization_pending"), tokenAnswer()}}
+		client, _ := newTestClient(t, stub.handler, WithDPoP(signer))
+		client.Auth.clock = newFakeClock()
+		if _, err := client.Auth.PollBackchannelToken(ctx, "ciba-1", PollOptions{
+			ClientAuth: ClientAuth{ClientID: "desk-app", ClientSecret: "s3cret"},
+		}); err != nil {
+			t.Fatalf("PollBackchannelToken: %v", err)
+		}
+		proofs := map[string]bool{}
+		for _, call := range stub.recorded() {
+			proofs[call.Headers.Get(DPoPHeader)] = true
+		}
+		if len(proofs) != 2 || proofs[""] {
+			t.Errorf("want a new proof with each of the 2 polls, got %d", len(proofs))
+		}
+	})
+
 	t.Run("polls with the CIBA grant and a new assertion each time", func(t *testing.T) {
 		signer, err := GenerateClientAssertionSigner("ES256", "desk-key")
 		if err != nil {

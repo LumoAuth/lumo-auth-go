@@ -1,6 +1,7 @@
 package lumoauth
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -8,9 +9,11 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -399,13 +402,13 @@ func TestVerifyAccessTokenDiscovery(t *testing.T) {
 	if jwksCalls != 2 {
 		t.Errorf("jwks fetched %d times, want 2", jwksCalls)
 	}
-	// A kid that is still unknown after the refetch is rejected, not looped.
+	// An unknown kid right after a refetch is rejected without another fetch.
 	token = rotated.mint(t, map[string]any{"iss": issuer}, map[string]any{"kid": "ghost"})
 	if _, err := VerifyAccessToken(ctx, token, opts); RejectionReason(err) != TokenRejectedUnknownKey {
 		t.Errorf("ghost kid: %v", err)
 	}
-	if jwksCalls != 3 {
-		t.Errorf("jwks fetched %d times, want 3", jwksCalls)
+	if jwksCalls != 2 {
+		t.Errorf("jwks fetched %d times, want 2", jwksCalls)
 	}
 
 	// Discovery pointing off-origin is refused.
@@ -415,6 +418,74 @@ func TestVerifyAccessTokenDiscovery(t *testing.T) {
 	t.Cleanup(evil.Close)
 	if _, err := FetchAccessTokenJWKS(ctx, evil.URL+"/orgs/x/api/v1", nil); err == nil || !strings.Contains(err.Error(), "origin") {
 		t.Errorf("off-origin jwks_uri: %v", err)
+	}
+}
+
+// TestUnknownKidCannotExhaustTheKeys: anyone can send a token with a made-up
+// kid. It must not cause a fetch per request, and when the fetch fails, the
+// keys that the cache has must still verify valid tokens.
+func TestUnknownKidCannotExhaustTheKeys(t *testing.T) {
+	s := newTestTokenSigner(t)
+	var mu sync.Mutex
+	var calls int
+	down := false
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "openid-configuration") {
+			calls++
+			writeJSON(w, 200, map[string]any{"jwks_uri": server.URL + "/orgs/acme-corp/api/v1/.well-known/jwks.json"})
+			return
+		}
+		if down {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, 200, s.jwks)
+	}))
+	t.Cleanup(server.Close)
+	issuer := server.URL + "/orgs/acme-corp/api/v1"
+	cache := NewAccessTokenKeyCache(issuer, time.Hour, nil)
+	opts := AccessTokenVerifyOptions{Issuer: issuer, Resource: testResource, KeyCache: cache}
+	ctx := context.Background()
+	valid := s.mint(t, map[string]any{"iss": issuer}, nil)
+	ghost := s.mint(t, map[string]any{"iss": issuer}, map[string]any{"kid": "ghost"})
+	if _, err := VerifyAccessToken(ctx, valid, opts); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	down = true
+	mu.Unlock()
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := VerifyAccessToken(ctx, ghost, opts); err == nil || RejectionReason(err) != "" {
+				t.Errorf("an unknown kid while the keys cannot be read: %v, want the fetch error", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if calls != 2 {
+		t.Errorf("%d fetches for 20 unknown kids, want 2 (the first one and one refetch)", calls)
+	}
+	if _, err := VerifyAccessToken(ctx, valid, opts); err != nil {
+		t.Errorf("a failed refetch must keep the good keys: %v", err)
+	}
+
+	// After the interval it asks again, and finds the keys.
+	mu.Lock()
+	down = false
+	mu.Unlock()
+	cache.refetchAt = time.Now().Add(-unknownKidRefetchInterval)
+	if _, err := VerifyAccessToken(ctx, ghost, opts); RejectionReason(err) != TokenRejectedUnknownKey {
+		t.Errorf("ghost kid: %v", err)
+	}
+	if calls != 3 {
+		t.Errorf("%d fetches, want 3", calls)
 	}
 }
 
@@ -530,5 +601,37 @@ func TestAudienceClaimDecoding(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(`42`), &bad); err == nil {
 		t.Error("a number is not an audience")
+	}
+}
+
+// When the keys cannot be read, no token is accepted; the caller learns
+// nothing about the cause, which is in the log.
+func TestRequireAccessTokenWhenTheKeysCannotBeRead(t *testing.T) {
+	s := newTestTokenSigner(t)
+	token := s.mint(t, nil, nil)
+	down := httptest.NewServer(http.NotFoundHandler())
+	opts := s.opts()
+	opts.JWKS, opts.KeyCache = nil, NewAccessTokenKeyCache(down.URL, 0, nil)
+	down.Close()
+
+	var logged bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	handler := RequireAccessToken(opts)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("the handler must not run")
+	}))
+	r := httptest.NewRequest("GET", "https://mcp.example.com/mcp", nil)
+	r.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+
+	if w.Code != http.StatusServiceUnavailable || w.Body.String() != tokenUncheckedBody ||
+		w.Header().Get("WWW-Authenticate") != "" || w.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("answer = %d %v %s", w.Code, w.Header(), w.Body)
+	}
+	if !strings.Contains(logged.String(), strings.TrimPrefix(down.URL, "http://")) {
+		t.Errorf("the log does not name the cause: %s", logged.String())
 	}
 }

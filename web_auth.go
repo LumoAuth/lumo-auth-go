@@ -974,8 +974,9 @@ func sanitizeReturnTo(value, fallback string) string {
 	if value == "" || !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") {
 		return fallback
 	}
-	// "/\evil.com" is treated as protocol-relative by some browsers.
-	if strings.HasPrefix(value, `/\`) {
+	// Browsers read a backslash as a slash and drop tabs and line breaks, so
+	// "/\evil.com" and "/<tab>/evil.com" both lead to evil.com.
+	if strings.ContainsFunc(value, func(r rune) bool { return r == '\\' || r < 0x20 || r == 0x7f }) {
 		return fallback
 	}
 	return value

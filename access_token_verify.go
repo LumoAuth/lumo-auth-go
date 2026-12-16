@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -503,7 +505,7 @@ func accessTokenAlgAllowed(alg string) bool {
 }
 
 // accessTokenKey finds the signing key for kid: in the supplied JWKS, or
-// through a cache with one refetch on an unknown kid.
+// through a cache with one refetch (throttled) for an unknown kid.
 func accessTokenKey(ctx context.Context, kid, discoveryURL, issuer string, opts AccessTokenVerifyOptions) (*JWK, error) {
 	if opts.JWKS != nil {
 		if jwk, found := opts.JWKS.Find(kid); found {
@@ -523,9 +525,8 @@ func accessTokenKey(ctx context.Context, kid, discoveryURL, issuer string, opts 
 	if jwk, found := keys.Find(kid); found {
 		return jwk, nil
 	}
-	// The issuer may have rotated keys since the last fetch: refetch once.
-	cache.Invalidate()
-	if keys, err = cache.Get(ctx); err != nil {
+	// The issuer may have rotated keys since the last fetch.
+	if keys, err = cache.refetchForUnknownKid(); err != nil {
 		return nil, err
 	}
 	if jwk, found := keys.Find(kid); found {
@@ -809,7 +810,12 @@ type AccessTokenKeyCache struct {
 	mu        sync.Mutex
 	keys      *JWKS
 	expiresAt time.Time
-	fetchedAt time.Time
+
+	// The last refetch for an unknown kid. refetchMu is held while it runs,
+	// so that concurrent requests share one fetch.
+	refetchMu  sync.Mutex
+	refetchAt  time.Time
+	refetchErr error
 }
 
 // NewAccessTokenKeyCache builds a cache for one issuer. A ttl of 0 means
@@ -856,26 +862,39 @@ func (c *AccessTokenKeyCache) Get(ctx context.Context) (*JWKS, error) {
 		return nil, err
 	}
 
-	c.mu.Lock()
-	c.keys = keys
-	c.fetchedAt = time.Now()
-	c.expiresAt = c.fetchedAt.Add(c.ttl)
-	c.mu.Unlock()
+	c.store(keys)
 	return keys, nil
 }
 
-// refetchUnlessRecent fetches the key set again, unless the last fetch is
-// less than minAge old: then it returns the cached set.
-func (c *AccessTokenKeyCache) refetchUnlessRecent(ctx context.Context, minAge time.Duration) (*JWKS, error) {
+func (c *AccessTokenKeyCache) store(keys *JWKS) {
 	c.mu.Lock()
-	if c.keys != nil && time.Since(c.fetchedAt) < minAge {
-		keys := c.keys
-		c.mu.Unlock()
-		return keys, nil
-	}
+	c.keys = keys
+	c.expiresAt = time.Now().Add(c.ttl)
 	c.mu.Unlock()
-	c.Invalidate()
-	return c.Get(ctx)
+}
+
+// refetchForUnknownKid fetches the key set again, because a token names a
+// kid that the cached set does not have. Anyone can send such a token, so:
+//   - it fetches at most once per unknownKidRefetchInterval, and gives the
+//     outcome of the last fetch in between;
+//   - a failed fetch keeps the cached keys, which still verify other tokens;
+//   - the fetch does not end with the request that caused it.
+func (c *AccessTokenKeyCache) refetchForUnknownKid() (*JWKS, error) {
+	c.refetchMu.Lock()
+	defer c.refetchMu.Unlock()
+	if c.refetchAt.IsZero() || time.Since(c.refetchAt) >= unknownKidRefetchInterval {
+		ctx, cancel := context.WithTimeout(context.Background(), unknownKidRefetchTimeout)
+		defer cancel()
+		keys, err := fetchAccessTokenJWKS(ctx, c.issuer, c.discoveryURL, c.httpClient)
+		if err == nil {
+			c.store(keys)
+		}
+		c.refetchAt, c.refetchErr = time.Now(), err
+	}
+	if c.refetchErr != nil {
+		return nil, c.refetchErr
+	}
+	return c.Get(context.Background())
 }
 
 // Invalidate drops the cached keys, forcing the next Get to refetch.
@@ -944,6 +963,11 @@ func ContextWithAccessToken(ctx context.Context, claims *AccessTokenClaims) cont
 // proof without the expected nonce gets error="use_dpop_nonce" and the nonce
 // in a DPoP-Nonce header instead (RFC 9449 §9). When opts.JWKS is nil the
 // middleware keeps one key cache for the issuer.
+//
+// A token that cannot be checked (the issuer's keys cannot be read, or opts
+// are not valid) is never accepted: the answer is 503 with the fixed body
+// {"error": "temporarily_unavailable", …}, and the cause goes to the default
+// log/slog logger.
 func RequireAccessToken(opts AccessTokenVerifyOptions) func(http.Handler) http.Handler {
 	if opts.JWKS == nil && opts.KeyCache == nil {
 		// A configuration error leaves the cache unset. VerifyAccessToken
@@ -973,6 +997,16 @@ func RequireAccessToken(opts AccessTokenVerifyOptions) func(http.Handler) http.H
 					writeTokenChallenge(w, opts, "use_dpop_nonce", err.Error())
 					return
 				}
+				if RejectionReason(err) == "" {
+					// Not a verdict about the token. The cause names addresses
+					// and network errors: it is for the log only.
+					slog.ErrorContext(r.Context(), "lumoauth: an access token could not be checked", "error", err)
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("Cache-Control", "no-store")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, tokenUncheckedBody)
+					return
+				}
 				writeTokenChallenge(w, opts, "invalid_token", err.Error())
 				return
 			}
@@ -980,6 +1014,10 @@ func RequireAccessToken(opts AccessTokenVerifyOptions) func(http.Handler) http.H
 		})
 	}
 }
+
+// tokenUncheckedBody is the answer of RequireAccessToken when a token cannot
+// be checked.
+const tokenUncheckedBody = `{"error":"temporarily_unavailable","error_description":"The access token cannot be checked right now."}`
 
 // writeTokenChallenge answers 401 with the RFC 6750 / RFC 9449 challenges.
 func writeTokenChallenge(w http.ResponseWriter, opts AccessTokenVerifyOptions, errorCode, description string) {

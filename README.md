@@ -539,6 +539,9 @@ log.Fatal(http.ListenAndServe(":8080", mux))
 ```go
 func dashboard(w http.ResponseWriter, req *http.Request) {
     user := lumoauth.UserFromContext(req.Context())
+    // Plain text. In an HTML page, escape it (html/template does): an email
+    // address can contain < and >.
+    w.Header().Set("Content-Type", "text/plain; charset=utf-8")
     fmt.Fprintf(w, "Hi %s", user.Email)
 }
 ```
@@ -722,7 +725,8 @@ m2m, err := client.Auth.ClientCredentials(ctx, clientID, clientSecret, "reports:
 
 // Exchange a user's token for one that your API accepts (RFC 8693). A confidential
 // application authenticates: with its secret (Basic by default, or
-// ClientAuthMethod: lumoauth.ClientSecretPost) or with ClientAssertion (private_key_jwt).
+// ClientAuthMethod: lumoauth.ClientSecretPost), with ClientAssertion (private_key_jwt), or
+// with a ClientAuth, which can sign a new assertion for each request.
 // Token exchange must be switched on for the application.
 apiToken, err := client.Auth.TokenExchange(ctx, lumoauth.TokenExchangeParams{
     SubjectToken: tokens.AccessToken,
@@ -790,8 +794,8 @@ The calls below take a `lumoauth.ClientAuth`: the client ID and at most one cred
 | `ClientAssertion` | An assertion that you signed. It works once, so the polling calls refuse it |
 | `Attestation` | Attestation-based client authentication; see [Authenticate an app instance with an attestation](#authenticate-an-app-instance-with-an-attestation) |
 
-`ExchangeCodeParams` and `RefreshTokenParams` take a `ClientAuth` too, for applications that
-authenticate with a key. A refused client authentication is an `*APIError` with the code
+`ExchangeCodeParams`, `RefreshTokenParams`, `TokenExchangeParams` and `RevokeParams` take a
+`ClientAuth` too, for applications that authenticate with a key. A refused client authentication is an `*APIError` with the code
 `invalid_client` that matches `ErrAuthentication`, at 401 and at 400 alike.
 
 ### Sign in on a device without a browser
@@ -944,7 +948,8 @@ if err != nil {
 tokens, err := client.Auth.PollBackchannelToken(ctx, start.AuthReqID, start.PollOptions(auth))
 ```
 
-`PollBackchannelToken` follows the same rules and errors as `PollDeviceToken`. LumoAuth gives
+`PollBackchannelToken` follows the same rules and errors as `PollDeviceToken`. With a DPoP signer
+on the client (`WithDPoP`), each poll carries a proof and the tokens are bound to its key. LumoAuth gives
 the same answer for a person that it does not know, so the start never confirms the hint. Set
 one of `LoginHint`, `IDTokenHint` and `LoginHintToken`.
 
@@ -1620,7 +1625,9 @@ Inside the handler, `claims, _ := lumoauth.AccessTokenFromContext(r.Context())` 
 verified claims: `Subject` (`agent_agt_…` for an agent, a user id otherwise), `IsAgent`,
 `Scopes()` and `HasScope`, `Capabilities`, the delegation chain in `Act` (`ActorChain()`
 lists it), and `Confirmation.JKT` for a bound token. A missing or invalid token gets a 401
-with a `WWW-Authenticate` challenge and a JSON body.
+with a `WWW-Authenticate` challenge and a JSON body. When a token cannot be checked, because
+the organization's keys cannot be read, the request gets a 503 `temporarily_unavailable`
+without details, and the cause goes to the default `log/slog` logger.
 
 To verify a token yourself, call `VerifyAccessToken`:
 
@@ -1656,7 +1663,7 @@ protect := lumoauth.RequireAccessToken(lumoauth.AccessTokenVerifyOptions{
 ```
 
 The keys come from `{issuer}/.well-known/openid-configuration` and are cached per issuer,
-with one refetch when a token names an unknown `kid`. Pass `JWKS` to supply them yourself,
+with a refetch (at most one in 30 seconds) when a token names an unknown `kid`. Pass `JWKS` to supply them yourself,
 or `KeyCache` (`NewAccessTokenKeyCache`) to control the cache. Replayed proofs are caught by
 an in-memory `ReplayCache`; a server with several replicas should pass a shared
 implementation. Local verification does not check revocation.

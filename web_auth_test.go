@@ -568,9 +568,12 @@ func TestSanitizeReturnTo(t *testing.T) {
 		{"/dashboard", "/dashboard"},
 		{"/dashboard?tab=1", "/dashboard?tab=1"},
 		{"", fallback},
-		{"https://evil.com", fallback},     // absolute URL
-		{"//evil.com", fallback},           // protocol-relative
-		{`/\evil.com`, fallback},           // backslash trick
+		{"https://evil.com", fallback}, // absolute URL
+		{"//evil.com", fallback},       // protocol-relative
+		{`/\evil.com`, fallback},       // backslash trick
+		{"/\t/evil.com", fallback},     // browsers drop the tab
+		{"/\n/evil.com", fallback},
+		{`/x\..\evil`, fallback},
 		{"http://evil.com/path", fallback}, // absolute with scheme
 		{"javascript:alert(1)", fallback},  // scheme injection
 	}

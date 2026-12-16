@@ -295,3 +295,61 @@ func TestClientCredentialsWithBasicAuthentication(t *testing.T) {
 		t.Errorf("basic auth = %v %q %q, form %v", ok, id, secret, got.PostForm)
 	}
 }
+
+// A ClientAuth signs new single-use values for the request that repeats
+// after use_dpop_nonce; the secret and the agent's token stay out of it.
+func TestTokenExchangeWithClientAuth(t *testing.T) {
+	signer, err := GenerateClientAssertionSigner("ES256", "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dpop, _ := NewDPoPSigner()
+	var forms []url.Values
+	var headers []http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		forms, headers = append(forms, r.PostForm), append(headers, r.Header.Clone())
+		if len(forms) == 1 {
+			w.Header().Set(DPoPNonceHeader, "nonce-1")
+			writeJSON(w, 400, map[string]any{"error": "use_dpop_nonce"})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"access_token": "exchanged", "token_type": "DPoP"})
+	}))
+	t.Cleanup(server.Close)
+	client, err := New(WithBaseURL(server.URL), WithOrgID("acme-corp"), WithoutCredential(), WithDPoP(dpop))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := client.Auth.TokenExchange(ctx, TokenExchangeParams{
+		SubjectToken: "user-token", ClientAuth: &ClientAuth{ClientID: "client_1", AssertionSigner: signer},
+	}); err != nil {
+		t.Fatalf("TokenExchange: %v", err)
+	}
+	if len(forms) != 2 {
+		t.Fatalf("%d requests, want 2", len(forms))
+	}
+	for i, form := range forms {
+		if form.Get("client_id") != "client_1" || form.Get("client_assertion") == "" || form.Has("client_secret") ||
+			headers[i].Get("Authorization") != "" || headers[i].Get(DPoPHeader) == "" {
+			t.Errorf("request %d: form %v, headers %v", i, form, headers[i])
+		}
+	}
+	if forms[0].Get("client_assertion") == forms[1].Get("client_assertion") {
+		t.Error("the repeated request must carry a new assertion")
+	}
+
+	for name, params := range map[string]TokenExchangeParams{
+		"a secret too":      {SubjectToken: "t", ClientSecret: "s", ClientAuth: &ClientAuth{ClientID: "c", AssertionSigner: signer}},
+		"an assertion too":  {SubjectToken: "t", ClientAssertion: "a", ClientAuth: &ClientAuth{ClientID: "c", AssertionSigner: signer}},
+		"another client ID": {SubjectToken: "t", ClientID: "d", ClientAuth: &ClientAuth{ClientID: "c", AssertionSigner: signer}},
+	} {
+		if _, err := client.Auth.TokenExchange(ctx, params); !errors.Is(err, ErrValidation) {
+			t.Errorf("%s: err = %v, want a validation error", name, err)
+		}
+	}
+	if len(forms) != 2 {
+		t.Error("a refused call must send nothing")
+	}
+}

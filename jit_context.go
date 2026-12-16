@@ -23,6 +23,11 @@ const (
 // requests to that domain without the /orgs/{orgId} segment. Without that
 // method the paths are in the platform form, which a custom domain answers
 // with 404.
+//
+// A source whose tokens are DPoP-bound also has the method
+// DPoP() *DPoPSigner, as *Agent does (AgentConfig.DPoP). JITContext and
+// DelegationChain then present its tokens with the DPoP scheme and a proof,
+// and exchange them with a proof. LumoAuth refuses a bound token without one.
 type TokenSource interface {
 	BaseURL() string
 	OrgID() string
@@ -93,6 +98,7 @@ func NewJITContext(source TokenSource, opts ...JITContextOption) (*JITContext, e
 		customDomain:  customDomain,
 		orgID:         source.OrgID(),
 		tokenProvider: jit.bearer,
+		dpop:          dpopOf(source),
 		userAgent:     userAgent(),
 	})
 	jit.resource = jit.client.Jit
@@ -105,6 +111,14 @@ func (j *JITContext) TaskID() string { return j.taskID }
 // CaepSessionID returns the CAEP session ID for the current task, when the
 // server issued one.
 func (j *JITContext) CaepSessionID() string { return j.caepSessionID }
+
+// dpopOf is the DPoP signer of a token source, or nil.
+func dpopOf(source any) *DPoPSigner {
+	if bound, ok := source.(interface{ DPoP() *DPoPSigner }); ok {
+		return bound.DPoP()
+	}
+	return nil
+}
 
 // bearer resolves the token for JIT calls: the delegated token when one is
 // set, otherwise the source's own.

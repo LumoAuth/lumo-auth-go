@@ -4,6 +4,24 @@ Release notes of published versions are in [release-notes/](release-notes/).
 
 ## Unreleased
 
+- **Security:** the return address of a sign-in (`return_to`) is refused when it contains a backslash, a tab
+  or a line break. A browser reads such a path as the address of another site, so a link to your
+  login route could send the person there after the sign-in.
+- **Fixed:** `VerifyAccessToken` and `RequireAccessToken` fetched LumoAuth's signing keys again for
+  each token with an unknown `kid`, and a failed fetch dropped the keys that they had. Anyone who
+  sends made-up tokens could cause this. Now they fetch at most once in 30 seconds for an unknown
+  `kid`, concurrent requests share that fetch, and the cached keys stay when it fails.
+- **Fixed:** `RequireAccessToken` answers 503 `temporarily_unavailable` when a token cannot be
+  checked, for example because LumoAuth's signing keys cannot be read. It answered 401, with the
+  address and the network error in the body. No token is accepted meanwhile, and the cause goes to
+  the default `log/slog` logger.
+- **Fixed:** `JITContext` and `DelegationChain` work with an agent whose tokens are DPoP-bound
+  (`AgentConfig.DPoP`). They sent these tokens without a proof, so LumoAuth refused each call. A
+  `TokenSource` of your own takes part with a method `DPoP() *DPoPSigner`.
+- **New:** `TokenExchangeParams.ClientAuth`. An application that authenticates with a key
+  (`AssertionSigner`) or an attestation can now exchange tokens as it makes its other OAuth calls.
+  A new assertion is signed for each request, so the exchange also works when LumoAuth asks for a
+  DPoP nonce; a single `ClientAssertion` is refused on the repeated request.
 - **New:** Workload Authorization Grant: `Agent.RequestWorkloadGrant(ctx, audience, scopes...)`
   asks LumoAuth for a grant that names the agent at another authorization server, and
   `Agent.RedeemWorkloadGrant(ctx, params)` presents it there (`TokenEndpoint`) for an access

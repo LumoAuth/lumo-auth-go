@@ -452,14 +452,20 @@ type TokenExchangeParams struct {
 	// default, an Authorization header) or ClientSecretPost (form fields).
 	ClientAuthMethod string
 	// ClientAssertion is a private_key_jwt client assertion (RFC 7523),
-	// built with ClientAssertionSigner.Assertion, instead of a secret.
+	// built with ClientAssertionSigner.Assertion, instead of a secret. It
+	// works once; with a DPoP signer on the client, set ClientAuth with an
+	// AssertionSigner, which signs a new one when the request is repeated.
 	ClientAssertion string
+	// ClientAuth, when set, authenticates the application instead of the
+	// four fields above (leave those empty); see
+	// ExchangeCodeParams.ClientAuth.
+	ClientAuth *ClientAuth
 }
 
 // TokenExchange performs an RFC 8693 exchange — the primitive behind
 // delegation and MCP audience scoping. A confidential application
-// authenticates with ClientID and ClientSecret (Basic by default) or
-// ClientAssertion; an agent's on-behalf-of exchange needs none.
+// authenticates with ClientID and ClientSecret (Basic by default),
+// ClientAssertion or ClientAuth; an agent's on-behalf-of exchange needs none.
 func (r *AuthResource) TokenExchange(ctx context.Context, params TokenExchangeParams) (*TokenResponse, error) {
 	if params.SubjectToken == "" {
 		return nil, NewValidationError("SubjectToken is required for a token exchange")
@@ -480,6 +486,12 @@ func (r *AuthResource) TokenExchange(ctx context.Context, params TokenExchangePa
 	}
 	if len(params.Scopes) > 0 {
 		form.Set("scope", joinScopes(params.Scopes))
+	}
+	if params.ClientAuth != nil {
+		if params.ClientAssertion != "" || params.ClientAuthMethod != "" {
+			return nil, NewValidationError("with ClientAuth, leave ClientAssertion and ClientAuthMethod empty")
+		}
+		return r.tokenRequestWithClientAuth(ctx, form, params.ClientID, params.ClientSecret, *params.ClientAuth)
 	}
 	basic, err := applyClientAuth(form, clientAuth{
 		clientID: params.ClientID, secret: params.ClientSecret, assertion: params.ClientAssertion,

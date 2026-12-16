@@ -93,6 +93,10 @@ type DelegationChain struct {
 	redirectURI string
 	client      *Client
 	resource    *DelegationResource
+	// agentClient presents and exchanges the agent's own tokens: it has the
+	// agent's DPoP signer, when there is one. The person's tokens and a
+	// sub-agent's exchange go through client: they are not for that key.
+	agentClient *Client
 
 	mu               sync.Mutex
 	userTokens       map[string]*userTokens
@@ -163,14 +167,21 @@ func newDelegationChain(agent TokenSource) *DelegationChain {
 	// custom domain of the agent is kept and returned by the first call that
 	// needs an address. *Agent never has one: NewAgent refuses it.
 	customDomain, configErr := customDomainOf(agent)
-	chain.client = newClient(&clientConfig{
+	cfg := clientConfig{
 		baseURL:      agent.BaseURL(),
 		customDomain: customDomain,
 		configErr:    configErr,
 		orgID:        agent.OrgID(),
 		userAgent:    userAgent(),
-	})
+	}
+	chain.client = newClient(&cfg)
 	chain.resource = chain.client.Delegation
+	chain.agentClient = chain.client
+	if signer := dpopOf(agent); signer != nil {
+		bound := cfg
+		bound.dpop = signer
+		chain.agentClient = newClient(&bound)
+	}
 	return chain
 }
 
@@ -383,7 +394,7 @@ func (c *DelegationChain) ExchangeForResource(ctx context.Context, sessionID, re
 		return "", err
 	}
 
-	response, err := c.resource.ExchangeForResource(ctx, user.accessToken, agentToken, resource, scopes...)
+	response, err := c.agentClient.Delegation.ExchangeForResource(ctx, user.accessToken, agentToken, resource, scopes...)
 	if err != nil {
 		return "", annotateDelegationError(err, "token exchange failed")
 	}
@@ -415,7 +426,7 @@ func (c *DelegationChain) Do(ctx context.Context, sessionID, method, path string
 	if err != nil {
 		return err
 	}
-	return c.client.http.do(ctx, method, path, &request{
+	return c.agentClient.http.do(ctx, method, path, &request{
 		JSON:    body,
 		Headers: map[string]string{"Authorization": "Bearer " + token},
 	}, out)
@@ -428,7 +439,7 @@ func (c *DelegationChain) DoRaw(ctx context.Context, sessionID, method, path str
 	if err != nil {
 		return nil, err
 	}
-	return c.client.http.doRaw(ctx, method, path, &request{
+	return c.agentClient.http.doRaw(ctx, method, path, &request{
 		JSON:    body,
 		Headers: map[string]string{"Authorization": "Bearer " + token},
 	})

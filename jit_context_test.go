@@ -421,3 +421,91 @@ func TestJITContextDelegateOnBehalfOf(t *testing.T) {
 		t.Errorf("after delegation the context should use the delegated token, got %q", taskAuth)
 	}
 }
+
+// An agent whose tokens are DPoP-bound: the JIT context and the delegation
+// chain present them with the DPoP scheme and a proof, and exchange them with
+// a proof of the same key. A sub-agent's exchange gets no proof of ours.
+func TestJITContextAndDelegationChainWithABoundAgent(t *testing.T) {
+	signer, err := NewDPoPSigner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentToken := boundToken(signer.Thumbprint())
+	delegated := boundToken(signer.Thumbprint()) + "x"
+	type call struct{ path, auth, proof, actor string }
+	var calls []call
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		calls = append(calls, call{r.URL.Path, r.Header.Get("Authorization"), r.Header.Get(DPoPHeader), r.PostForm.Get("actor_token")})
+		switch {
+		case r.PostForm.Get("grant_type") == GrantTypeTokenExchange:
+			writeJSON(w, 200, map[string]any{"access_token": delegated, "token_type": "DPoP"})
+		case strings.HasSuffix(r.URL.Path, "/oauth/token"):
+			writeJSON(w, 200, map[string]any{"access_token": agentToken, "token_type": "DPoP", "expires_in": 3600})
+		default:
+			writeJSON(w, 200, map[string]any{"task_id": "task_1"})
+		}
+	}))
+	t.Cleanup(server.Close)
+	agent, err := NewAgent(AgentConfig{BaseURL: server.URL, OrgID: "acme-corp", ClientID: "agt_1", ClientSecret: "s", DPoP: signer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	last := func() call { return calls[len(calls)-1] }
+	expect := func(name, token string) {
+		t.Helper()
+		if got := last(); got.auth != "DPoP "+token || got.proof == "" {
+			t.Errorf("%s: Authorization %q, proof %q", name, got.auth, got.proof)
+			return
+		}
+		if _, claims, _ := decodeProof(t, last().proof); claims["ath"] != DPoPAccessTokenHash(token) {
+			t.Errorf("%s: ath = %v", name, claims["ath"])
+		}
+	}
+
+	jit, err := NewJITContext(agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := jit.CreateTask(ctx, CreateTaskParams{}); err != nil {
+		t.Fatal(err)
+	}
+	expect("task with the agent's token", agentToken)
+	if resp, err := jit.Call(ctx, "jit-token", "GET", server.URL+"/files", nil); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = resp.Body.Close()
+	}
+	if got := last(); got.auth != "Bearer jit-token" || got.proof != "" {
+		t.Errorf("a JIT token is a bearer token: %+v", got)
+	}
+	if err := jit.DelegateOnBehalfOf(ctx, "user-token"); err != nil {
+		t.Fatal(err)
+	}
+	if got := last(); got.actor != agentToken || got.proof == "" || got.auth != "" {
+		t.Errorf("exchange = %+v, want the agent's token and a proof", got)
+	}
+	if _, err := jit.CreateTask(ctx, CreateTaskParams{}); err != nil {
+		t.Fatal(err)
+	}
+	expect("task with the delegated token", delegated)
+
+	chain := NewDelegationChain(agent, "https://app.example.com/cb")
+	if err := chain.SetUserToken("s1", "user-token"); err != nil {
+		t.Fatal(err)
+	}
+	if err := chain.Do(ctx, "s1", "GET", "/files", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := calls[len(calls)-2]; got.actor != agentToken || got.proof == "" {
+		t.Errorf("chain exchange = %+v, want a proof", got)
+	}
+	expect("delegated request", delegated)
+	if _, err := chain.DelegateToSubAgent(ctx, "s1", "sub-agent-token"); err != nil {
+		t.Fatal(err)
+	}
+	if got := last(); got.actor != "sub-agent-token" || got.proof != "" {
+		t.Errorf("sub-agent exchange = %+v: a proof would bind its token to this agent's key", got)
+	}
+}
