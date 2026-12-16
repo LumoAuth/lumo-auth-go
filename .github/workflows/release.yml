@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  MODULE: github.com/lumoauth/lumo-auth-go
+  MODULE: github.com/lumoauth/lumo-auth-go/v2
 
 jobs:
   release:

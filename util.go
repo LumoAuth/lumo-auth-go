@@ -26,7 +26,7 @@ func userAgent() string {
 	return "lumoauth-go/" + version + " (" + runtime.Version() + ")"
 }
 
-const modulePath = "github.com/lumoauth/lumo-auth-go"
+const modulePath = "github.com/lumoauth/lumo-auth-go/v2"
 
 // splitScopes splits a space-separated OAuth scope string, dropping empties.
 func splitScopes(scope string) []string {

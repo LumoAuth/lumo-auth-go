@@ -73,11 +73,11 @@ The SDK has the same namespaces and the same error codes as the [JS](../sdk-js) 
 ## Install
 
 ```bash
-go get github.com/lumoauth/lumo-auth-go
+go get github.com/lumoauth/lumo-auth-go/v2
 ```
 
 ```go
-import lumoauth "github.com/lumoauth/lumo-auth-go"
+import lumoauth "github.com/lumoauth/lumo-auth-go/v2"
 ```
 
 ## Quick start
@@ -93,7 +93,7 @@ import (
     "log"
     "os"
 
-    lumoauth "github.com/lumoauth/lumo-auth-go"
+    lumoauth "github.com/lumoauth/lumo-auth-go/v2"
 )
 
 func main() {
@@ -166,7 +166,7 @@ import (
     "log"
     "os"
 
-    lumoauth "github.com/lumoauth/lumo-auth-go"
+    lumoauth "github.com/lumoauth/lumo-auth-go/v2"
 )
 
 func main() {
@@ -1806,7 +1806,7 @@ import (
     "net/http"
     "os"
 
-    lumoauth "github.com/lumoauth/lumo-auth-go"
+    lumoauth "github.com/lumoauth/lumo-auth-go/v2"
 )
 
 func main() {
@@ -2451,7 +2451,7 @@ scopes include `poppy:verify`. They send HTTP Basic and no other credential.
 
 ## Versioning and compatibility
 
-`go get github.com/lumoauth/lumo-auth-go` installs the latest version. The
+`go get github.com/lumoauth/lumo-auth-go/v2` installs the latest version. The
 [release notes](release-notes) list every version and what changed in it. The SDK sends its
 own version in the `User-Agent` header, as `lumoauth-go/` followed by the value of
 `lumoauth.Version`. It needs a LumoAuth server whose API is version 1.0.0 or later.
