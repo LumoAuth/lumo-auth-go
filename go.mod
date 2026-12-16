@@ -1,4 +1,4 @@
-module github.com/lumoauth/lumo-auth-go
+module github.com/lumoauth/lumo-auth-go/v2
 
 go 1.22
 
