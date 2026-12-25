@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -52,6 +51,10 @@ type AAuthConfig struct {
 	HTTPClient *http.Client
 	// SkipCertValidation disables TLS verification. Local development only.
 	SkipCertValidation bool
+	// TraceparentFunc gives the W3C traceparent value of each request; see
+	// WithTraceparentFunc. The header is not part of an HTTP message
+	// signature.
+	TraceparentFunc TraceparentFunc
 }
 
 // AAuthClient speaks the AAuth (Agent Auth) protocol, which extends OAuth
@@ -60,7 +63,7 @@ type AAuthConfig struct {
 //
 //	client, err := lumoauth.NewAAuthClient(lumoauth.AAuthConfig{
 //	    AgentIdentifier: "https://my-agent.example.com",
-//	    PrivateKeyPEM:   os.Getenv("AGENT_PRIVATE_KEY"),
+//	    PrivateKeyPEM:   os.Getenv("LUMOAUTH_AGENT_PRIVATE_KEY"),
 //	    OrgID:           "acme-corp",
 //	})
 //	if err != nil {
@@ -116,10 +119,10 @@ func NewAAuthClient(cfg AAuthConfig) (*AAuthClient, error) {
 
 	client := &AAuthClient{
 		agentIdentifier: cfg.AgentIdentifier,
-		baseURL:         strings.TrimRight(firstNonEmpty(cfg.BaseURL, os.Getenv(EnvBaseURL), DefaultBaseURL), "/"),
+		baseURL:         strings.TrimRight(firstNonEmpty(cfg.BaseURL, envValue(EnvBaseURL), DefaultBaseURL), "/"),
 		customDomain:    customDomain,
 		issuer:          strings.TrimSpace(cfg.Issuer),
-		orgID:           firstNonEmpty(cfg.OrgID, os.Getenv(EnvOrgID)),
+		orgID:           firstNonEmpty(cfg.OrgID, envValue(EnvOrgID)),
 		kid:             firstNonEmpty(cfg.Kid, DefaultKid),
 		privateKeyPEM:   cfg.PrivateKeyPEM,
 		signer:          signer,
@@ -133,6 +136,7 @@ func NewAAuthClient(cfg AAuthConfig) (*AAuthClient, error) {
 	client.http.customDomain = customDomain
 	client.http.orgID = client.orgID
 	client.http.userAgent = userAgent()
+	client.http.traceparentFunc = cfg.TraceparentFunc
 	if cfg.HTTPClient != nil {
 		client.http.doer = cfg.HTTPClient
 	}

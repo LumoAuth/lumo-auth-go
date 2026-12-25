@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,6 +22,9 @@ import (
 //     (Authorization: Bearer …), an apiKey is sent as X-API-Key. The two are
 //     never sent together — the server rejects ambiguous credentials. A
 //     request with Basic set carries HTTP Basic instead of both.
+//   - sends its own credential only to the origin of baseURL. A request to
+//     another origin carries only a credential that the call itself names,
+//     and a redirect never carries a credential or a body to another host.
 //   - maps error statuses onto the typed errors in errors.go, reading
 //     error / code / error_description / message out of JSON bodies.
 //   - wraps transport failures in *NetworkError.
@@ -37,13 +41,20 @@ type httpClient struct {
 	orgID         string
 	apiKey        string
 	tokenProvider TokenProvider
-	doer          *http.Client
-	timeout       time.Duration
-	userAgent     string
-	headers       map[string]string
+	// agentAPIKey is the key of an API-key agent (agk_). It is sent as
+	// "Authorization: Bearer" on requests to the client's own origin, never
+	// with a DPoP proof, and it is never given out as a token.
+	agentAPIKey string
+	doer        *http.Client
+	timeout     time.Duration
+	userAgent   string
+	headers     map[string]string
 	// dpop, when set, binds token requests to its key and presents bound
 	// tokens with the DPoP scheme plus a proof (RFC 9449).
 	dpop *DPoPSigner
+	// traceparentFunc, when set, gives the traceparent of a request; see
+	// trace.go for the order of the sources.
+	traceparentFunc TraceparentFunc
 }
 
 // TokenProvider returns the bearer token to authenticate a request with. It
@@ -97,6 +108,11 @@ type request struct {
 	// nothing else: no bearer token and no API key is sent, even when the
 	// client holds one. The Personal Agent Protocol calls use it.
 	Basic *basicCredentials
+	// Bearer is a token that the call itself names as its one credential (a
+	// JIT token at jit.redeem). It is sent as `Authorization: Bearer` to the
+	// client's own origin only, without a DPoP proof, and the client's own
+	// token or API key is not sent with it.
+	Bearer string
 	// Timeout overrides the client default for this call.
 	Timeout time.Duration
 	// NoCredentialHeaders is for a call whose form holds its only credential
@@ -107,6 +123,12 @@ type request struct {
 	// NoRedirect makes a redirect answer an error instead of a second
 	// request: the body of this call must not be sent to another address.
 	NoRedirect bool
+	// Traceparent is the traceparent argument of the call (the first source
+	// of the header). A value that is not valid is ignored.
+	Traceparent string
+	// StatusOut, when set, receives the HTTP status of the answer, for a
+	// call whose meaning depends on it (201 or 202 of approvals.create).
+	StatusOut *int
 }
 
 // basicCredentials are a client ID and a client secret for HTTP Basic.
@@ -250,6 +272,9 @@ func (c *httpClient) doHeaders(ctx context.Context, method, pathOrURL string, re
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if req != nil && req.StatusOut != nil {
+		*req.StatusOut = resp.StatusCode
+	}
 
 	body, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
@@ -281,9 +306,9 @@ func (c *httpClient) doRaw(ctx context.Context, method, pathOrURL string, req *r
 		return nil, c.configErr
 	}
 
-	target := pathOrURL
-	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
-		target = c.baseURL + c.ownPath(target)
+	target, own, err := c.requestTarget(pathOrURL)
+	if err != nil {
+		return nil, err
 	}
 	if len(req.Query) > 0 {
 		sep := "?"
@@ -330,24 +355,37 @@ func (c *httpClient) doRaw(ctx context.Context, method, pathOrURL string, req *r
 		httpReq.Header.Set("User-Agent", c.userAgent)
 	}
 	for k, v := range c.headers {
+		if !own && credentialHeader(k) {
+			// A credential of a WithHeader option is for LumoAuth only.
+			continue
+		}
 		httpReq.Header.Set(k, v)
 	}
 	for k, v := range req.Headers {
 		httpReq.Header.Set(k, v)
 	}
 
-	if err := c.injectCredentials(ctx, httpReq, req); err != nil {
+	// W3C Trace Context, for every request. The value is fixed before the
+	// credentials are resolved, so that a token request that this call
+	// causes carries the same trace ID. A header that the caller set is kept
+	// as it is; when it is valid, it also is the trace of that token request.
+	if own := httpReq.Header.Get(TraceparentHeader); own != "" {
+		ctx = c.traceContextFor(ctx, own)
+	} else {
+		ctx = c.traceContextFor(ctx, req.Traceparent)
+		if traceparent := c.resolveTraceparent(ctx, req.Traceparent); traceparent != "" {
+			httpReq.Header.Set(TraceparentHeader, traceparent)
+		}
+	}
+
+	if err := c.injectCredentials(ctx, httpReq, req, own); err != nil {
+		return nil, err
+	}
+	if err := refuseAgentAPIKeyMisuse(httpReq, req, own); err != nil {
 		return nil, err
 	}
 
-	doer := c.doer
-	if req.NoRedirect {
-		// A copy for this one request: the client's own redirect rule stays.
-		single := *c.doer
-		single.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		doer = &single
-	}
-	resp, err := doer.Do(httpReq)
+	resp, err := c.redirectGuarded(req.NoRedirect).Do(httpReq)
 	if err != nil {
 		return nil, newNetworkError(fmt.Sprintf("request to %s failed: %v", target, err), err)
 	}
@@ -359,15 +397,118 @@ func (c *httpClient) doRaw(ctx context.Context, method, pathOrURL string, req *r
 	return resp, nil
 }
 
+// requestTarget turns the address of a request into a URL. The address is a
+// path with a leading "/", which is joined to baseURL, or a full http(s)
+// URL. Every other form is an error: joined to baseURL, an address such as
+// "@other.example/x" would name another host. own reports whether the URL
+// has the origin of baseURL, the only origin that gets the client's own
+// credential.
+func (c *httpClient) requestTarget(pathOrURL string) (target string, own bool, err error) {
+	base, baseErr := url.Parse(c.baseURL)
+	if strings.HasPrefix(pathOrURL, "http://") || strings.HasPrefix(pathOrURL, "https://") {
+		parsed, err := url.Parse(pathOrURL)
+		if err != nil || parsed.Host == "" {
+			return "", false, NewValidationError("the address of the request is not a valid URL")
+		}
+		if parsed.User != nil {
+			return "", false, NewValidationError("the address of the request must not hold a user name or a password")
+		}
+		return pathOrURL, baseErr == nil && sameURLOrigin(parsed, base), nil
+	}
+	if !strings.HasPrefix(pathOrURL, "/") {
+		return "", false, NewValidationError(
+			"the address of the request must be a path that starts with \"/\", or a full http(s) URL")
+	}
+	target = c.baseURL + c.ownPath(pathOrURL)
+	parsed, err := url.Parse(target)
+	if err != nil || baseErr != nil || parsed.User != nil || !sameURLOrigin(parsed, base) {
+		return "", false, NewValidationError("the path of the request does not give an address of the configured base URL")
+	}
+	return target, true, nil
+}
+
+// sameURLOrigin reports whether two URLs have the same scheme, host and port.
+func sameURLOrigin(a, b *url.URL) bool {
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if strings.EqualFold(u.Scheme, "https") {
+			return "443"
+		}
+		return "80"
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b)
+}
+
+// credentialHeader reports whether a header carries a credential.
+func credentialHeader(name string) bool {
+	switch http.CanonicalHeaderKey(name) {
+	case "Authorization", "X-Api-Key", "Dpop", "Cookie", "Proxy-Authorization":
+		return true
+	}
+	return false
+}
+
+// redirectGuarded is the client's *http.Client with one more redirect rule,
+// as a copy for one request. A request that carries a credential header or
+// a body is not redirected to another origin: the answer with the 3xx
+// status comes back instead. net/http by itself removes only Authorization
+// and Cookie, and it sends the body of a 307 or 308 answer again. The same
+// host over https instead of http is allowed. noRedirect follows nothing.
+func (c *httpClient) redirectGuarded(noRedirect bool) *http.Client {
+	single := *c.doer
+	previous := c.doer.CheckRedirect
+	single.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		first := via[0]
+		if noRedirect {
+			return http.ErrUseLastResponse
+		}
+		carries := first.Body != nil && first.Body != http.NoBody
+		for name := range first.Header {
+			carries = carries || credentialHeader(name)
+		}
+		upgrade := first.URL.Scheme == "http" && next.URL.Scheme == "https" &&
+			strings.EqualFold(first.URL.Hostname(), next.URL.Hostname())
+		if carries && !upgrade && !sameURLOrigin(next.URL, first.URL) {
+			return http.ErrUseLastResponse
+		}
+		if previous != nil {
+			return previous(next, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &single
+}
+
 // injectCredentials adds exactly one credential header, unless the caller
-// already supplied one or asked for an unauthenticated request.
-func (c *httpClient) injectCredentials(ctx context.Context, httpReq *http.Request, req *request) error {
+// already supplied one or asked for an unauthenticated request. own says
+// that the request goes to the client's own origin: the client's own
+// credential (its token, its API key) is never added to another request.
+func (c *httpClient) injectCredentials(ctx context.Context, httpReq *http.Request, req *request, own bool) error {
 	if req.Basic != nil {
+		if !own {
+			return NewValidationError("client credentials are sent only to the configured base URL")
+		}
 		// Basic replaces every other credential, including one that a
 		// WithHeader option or the caller put on the request.
 		httpReq.Header.Del("X-API-Key")
 		httpReq.Header.Del("DPoP")
 		httpReq.Header.Set("Authorization", req.Basic.header())
+		return nil
+	}
+	if req.Bearer != "" {
+		if !own {
+			return NewValidationError("this token is sent only to the configured base URL")
+		}
+		// The token replaces every other credential, including one that a
+		// WithHeader option put on every request.
+		httpReq.Header.Del("X-API-Key")
+		httpReq.Header.Del("DPoP")
+		httpReq.Header.Set("Authorization", "Bearer "+req.Bearer)
 		return nil
 	}
 	if req.NoAuth {
@@ -388,6 +529,17 @@ func (c *httpClient) injectCredentials(ctx context.Context, httpReq *http.Reques
 	if httpReq.Header.Get("X-API-Key") != "" {
 		return nil
 	}
+	if !own {
+		if c.tokenProvider != nil || c.apiKey != "" || c.agentAPIKey != "" {
+			return validationErrorf("this client sends its credential only to %s, and the address of the request has "+
+				"another origin. Give a path, or build a client for that address", c.baseURL)
+		}
+		return nil
+	}
+	if c.agentAPIKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.agentAPIKey)
+		return nil
+	}
 	if c.tokenProvider != nil {
 		token, err := c.tokenProvider(ctx)
 		if err != nil {
@@ -401,6 +553,39 @@ func (c *httpClient) injectCredentials(ctx context.Context, httpReq *http.Reques
 		// API keys travel in X-API-Key, leaving Authorization free for
 		// bearer tokens. Sending both is a server-side error.
 		httpReq.Header.Set("X-API-Key", c.apiKey)
+	}
+	return nil
+}
+
+// agentAPIKeyPrefix starts every agent API key.
+const agentAPIKeyPrefix = "agk_"
+
+// refuseAgentAPIKeyMisuse is the second check for an agent API key, after
+// the rules of each call: whatever built the request, a key is never the
+// subject token, the actor token or the assertion of a grant, and it never
+// goes to another origin than the client's own. The key does not expire, so
+// a request that would carry it elsewhere is not sent. The error does not
+// show the key.
+func refuseAgentAPIKeyMisuse(httpReq *http.Request, req *request, own bool) error {
+	for _, name := range []string{"subject_token", "actor_token", "assertion"} {
+		if strings.HasPrefix(req.Form.Get(name), agentAPIKeyPrefix) {
+			return validationErrorf("an agent API key cannot be the %s of a token request: the key is the credential of "+
+				"requests to LumoAuth and is not a token of the agent", name)
+		}
+	}
+	if own {
+		return nil
+	}
+	_, credentials, _ := strings.Cut(httpReq.Header.Get("Authorization"), " ")
+	carries := strings.HasPrefix(strings.TrimSpace(credentials), agentAPIKeyPrefix) ||
+		strings.HasPrefix(strings.TrimSpace(httpReq.Header.Get("X-API-Key")), agentAPIKeyPrefix)
+	for _, values := range req.Form {
+		for _, value := range values {
+			carries = carries || strings.HasPrefix(value, agentAPIKeyPrefix)
+		}
+	}
+	if carries {
+		return NewValidationError("an agent API key is sent only to LumoAuth, and the address of this request has another origin")
 	}
 	return nil
 }
@@ -421,7 +606,7 @@ func apiErrorFromResponse(resp *http.Response, body []byte) *APIError {
 	parsed := parseBody(resp, body)
 	message, code := extractError(resp.StatusCode, parsed)
 	apiErr := newAPIError(resp.StatusCode, code, message, parsed)
-	if resp.StatusCode == http.StatusTooManyRequests {
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 		apiErr.RetryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
 	}
 	return withBodyCodeError(apiErr, code)
@@ -496,6 +681,9 @@ func parseRetryAfter(value string) time.Duration {
 // bearerToken resolves the current bearer token, if the client has a
 // provider. Used by flows that must present the token in a request body.
 func (c *httpClient) bearerToken(ctx context.Context) (string, error) {
+	if c.agentAPIKey != "" {
+		return "", errNoAccessTokenWithAPIKey()
+	}
 	if c.tokenProvider == nil {
 		return "", nil
 	}

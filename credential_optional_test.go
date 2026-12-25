@@ -152,7 +152,7 @@ func TestRequireAccessTokenAsksForTheNonce(t *testing.T) {
 
 	opts := s.opts()
 	opts.DPoPNonce = func(*http.Request) string { return "rs-nonce-7" }
-	handler := RequireAccessToken(opts)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
+	handler := mustRequireAccessToken(t, opts)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
 
 	call := func(proofOpts ...DPoPProofOption) *httptest.ResponseRecorder {
 		proof, _ := signer.Proof("POST", "https://mcp.example.com/mcp", append([]DPoPProofOption{WithProofAccessToken(token)}, proofOpts...)...)

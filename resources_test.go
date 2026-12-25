@@ -1145,6 +1145,8 @@ func TestApprovalsResource(t *testing.T) {
 				"task_id":        "wire-001",
 				"approved_by":    map[string]any{"user_id": 7},
 			},
+			// Require redeems one use before it returns.
+			map[string]any{"redeemed": true, "use": 1, "max_uses": 1, "uses_remaining": 0},
 		))
 
 		result, err := client.Approvals.Require(ctx, ApprovalParams{
@@ -1153,8 +1155,11 @@ func TestApprovalsResource(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Require: %v", err)
 		}
-		if !result.Approved() {
+		if !result.Approved() || result.Redemption == nil || result.Redemption.Use != 1 {
 			t.Errorf("result = %+v", result)
+		}
+		if last := calls[len(calls)-1]; len(calls) != 3 || last.Method != "POST" || !strings.HasSuffix(last.Path, "/approvals/appr_1/redeem") {
+			t.Errorf("calls = %+v", calls)
 		}
 		if result.ApprovedBy == nil || result.ApprovedBy.UserID != "7" {
 			t.Errorf("approver = %+v", result.ApprovedBy)
@@ -1175,12 +1180,12 @@ func TestApprovalsResource(t *testing.T) {
 		if !errors.Is(err, ErrApprovalDenied) {
 			t.Fatalf("expected ErrApprovalDenied, got %v", err)
 		}
-		if result == nil || result.Status != ApprovalDenied {
-			t.Errorf("the final payload should still be returned: %+v", result)
+		if result != nil {
+			t.Errorf("Require returns no result with a denial: %+v", result)
 		}
 
 		var approvalErr *ApprovalError
-		if !errors.As(err, &approvalErr) || approvalErr.Approval == nil {
+		if !errors.As(err, &approvalErr) || approvalErr.Approval == nil || approvalErr.Approval.Status != ApprovalDenied {
 			t.Error("the error should carry the approval payload for audit")
 		}
 	})

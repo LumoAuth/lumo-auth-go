@@ -3,6 +3,7 @@ package lumoauth
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 )
 
 // JitMaxTTL is the longest lifetime the server will grant a JIT token.
@@ -28,6 +29,10 @@ type CreateTaskParams struct {
 	Type string
 	// OnBehalfOf is the user's email when the agent acts for someone.
 	OnBehalfOf string
+	// ParentTaskID makes the new task one step of a task that is open: the
+	// audit trail then shows the steps below their parent. It must name an
+	// open task of the same organization, or LumoAuth refuses the request.
+	ParentTaskID string
 }
 
 // CreateTask opens an ephemeral task — an isolated sub-identity that JIT
@@ -43,6 +48,9 @@ func (r *JitResource) CreateTask(ctx context.Context, params CreateTaskParams) (
 	}
 	if params.OnBehalfOf != "" {
 		body["on_behalf_of"] = params.OnBehalfOf
+	}
+	if params.ParentTaskID != "" {
+		body["parent_task_id"] = params.ParentTaskID
 	}
 
 	var task JitTask
@@ -173,6 +181,120 @@ func (r *JitResource) Token(ctx context.Context, requestID string) (*TokenRespon
 	}
 	return &token, nil
 }
+
+// RedeemGrantParams describes one redemption of a JIT grant: which grant,
+// and what the call that is about to run is.
+type RedeemGrantParams struct {
+	// Token is the JIT token that arrived with the call. With it the token
+	// is the credential of the request: the SDK sends it as the bearer token
+	// to LumoAuth and sends no credential of this client with it. An API or
+	// MCP server that received the token uses this form.
+	Token string
+	// GrantID names the grant (TokenResponse.GrantID of Jit.Token). It is
+	// required without Token: the request then carries the credential of
+	// this client, which must be the agent of the grant. With Token it is
+	// optional, and LumoAuth refuses a grant ID that is not the token's.
+	GrantID string
+	// CallSHA256 is the digest of the call that is about to run
+	// (CallDigest): 64 lower-case hexadecimal characters. It is required
+	// when the grant is bound to a call.
+	CallSHA256 string
+	// Call is the call itself, in place of CallSHA256: the SDK computes the
+	// digest from the name and the arguments.
+	Call *ActionCall
+	// Amount is the amount of the call as a decimal string ("50.00"), and
+	// Currency is its ISO 4217 code in upper case. Give both, or neither.
+	// They are required when the grant carries an amount and is not bound
+	// to a call.
+	Amount   string
+	Currency string
+}
+
+// JitRedemption is the answer to Jit.Redeem: LumoAuth counted one use of
+// the grant.
+type JitRedemption struct {
+	GrantID string `json:"grant_id,omitempty"`
+	AgentID string `json:"agent_id,omitempty"`
+	TaskID  string `json:"task_id,omitempty"`
+	// AuthorizationDetails are the facts of the grant, as LumoAuth stored
+	// them.
+	AuthorizationDetails map[string]any `json:"authorization_details,omitempty"`
+	// CallSHA256, Amount and Currency say what this redemption stands for.
+	CallSHA256 string `json:"call_sha256,omitempty"`
+	Amount     string `json:"amount,omitempty"`
+	Currency   string `json:"currency,omitempty"`
+	// Use is the number of this use, counted from 1. MaxUses is how often
+	// the grant may be redeemed, and UsesRemaining is what is left after
+	// this use. MaxUses is 0 for a grant without a use count;
+	// UsesRemaining says nothing then.
+	Use           int `json:"use"`
+	MaxUses       int `json:"max_uses"`
+	UsesRemaining int `json:"uses_remaining"`
+	// ExpiresAt is the time at which the grant expires.
+	ExpiresAt string `json:"expires_at,omitempty"`
+}
+
+// Redeem asks LumoAuth to count one use of a JIT grant. Call it right
+// before the action, in the code that runs the action. A valid JIT token
+// shows that the action was approved; the redemption shows that this use
+// was not spent before:
+//
+//	digest, _ := lumoauth.CallDigest("create_refund", args)
+//	if _, err := client.Jit.Redeem(ctx, lumoauth.RedeemGrantParams{
+//	    Token: jitToken, CallSHA256: digest,
+//	}); err != nil {
+//	    return err // not redeemed: the action must not run
+//	}
+//	createRefund(args)
+//
+// There are two forms. With Token, the JIT token is the credential, and the
+// client needs none of its own (see WithoutCredential). Without Token, the
+// request carries the credential of this client and GrantID is required; an
+// agent uses this form, also an agent with an API key.
+//
+// Redeem returns a result only when LumoAuth answered 200 with `redeemed`
+// set to true. Every other answer is an error, and the action must not run:
+//
+//   - an error status is an *APIError whose code is the reason:
+//     call_required, amount_required, call_mismatch, amount_mismatch,
+//     grant_used, grant_not_active, invalid_token, or limit_exceeded (which
+//     matches ErrLimitExceeded and ErrRateLimited, and carries a
+//     *LimitError);
+//   - another 2xx answer is an *ApprovalError that matches ErrApprovalDenied;
+//   - a failed connection matches ErrNetwork.
+//
+// The SDK sends one request and never repeats it, also not after a 429 or a
+// failed connection, because a second request could spend a second use.
+func (r *JitResource) Redeem(ctx context.Context, params RedeemGrantParams) (*JitRedemption, error) {
+	if params.Token == "" && params.GrantID == "" {
+		return nil, NewValidationError("Token or GrantID is required: the JIT token of the call, or the grant ID with the agent's own credential")
+	}
+	if params.Token != "" && !visibleASCIIPattern.MatchString(params.Token) {
+		return nil, NewValidationError("Token is not a bearer token: it holds white space or a character outside visible ASCII")
+	}
+	members, err := redemptionMembers(params.CallSHA256, params.Call, params.Amount, params.Currency)
+	if err != nil {
+		return nil, err
+	}
+	if params.GrantID != "" {
+		members["grant_id"] = params.GrantID
+	}
+	// With a JIT token, the token is the one credential of the request.
+	raw, err := r.http.redeem(ctx, RouteJitRedeem, nil, &request{JSON: members, Bearer: params.Token})
+	if err != nil {
+		return nil, err
+	}
+	var redemption JitRedemption
+	if err := json.Unmarshal(raw, &redemption); err != nil {
+		return nil, NewValidationError("could not decode the answer to the redemption: " + err.Error())
+	}
+	return &redemption, nil
+}
+
+// visibleASCIIPattern matches a value of visible ASCII characters only, with
+// no white space: the form of a token in an Authorization header and of an
+// address in a challenge.
+var visibleASCIIPattern = regexp.MustCompile(`^[\x21-\x7e]+$`)
 
 // Pending lists the permission requests awaiting human approval. It is a
 // reviewer call: it needs a browser session or a user access token with the

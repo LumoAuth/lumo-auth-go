@@ -22,7 +22,7 @@ import (
 // client secret. Whenever it needs a token, it signs a short-lived JWT with its
 // private key and sends that instead:
 //
-//	signer, err := lumoauth.LoadClientAssertionSigner(os.Getenv("AGENT_PRIVATE_KEY"),
+//	signer, err := lumoauth.LoadClientAssertionSigner(os.Getenv("LUMOAUTH_AGENT_PRIVATE_KEY"),
 //		lumoauth.ClientAssertionOptions{KeyID: "agent-2026-11"})
 //	agent, err := lumoauth.NewAgent(lumoauth.AgentConfig{ClientID: "agt_…", PrivateKey: signer})
 //
@@ -41,11 +41,6 @@ const (
 	ClientAssertionTyp = "client-authentication+jwt"
 	// MaxClientAssertionLifetime is the longest validity LumoAuth accepts.
 	MaxClientAssertionLifetime = 10 * time.Minute
-
-	// EnvAgentPrivateKey holds the PEM private key of a private key JWT agent.
-	EnvAgentPrivateKey = "AGENT_PRIVATE_KEY"
-	// EnvAgentKeyID holds the kid of the registered public key.
-	EnvAgentKeyID = "AGENT_KEY_ID"
 )
 
 var rsaAssertionAlgorithms = map[string]crypto.Hash{

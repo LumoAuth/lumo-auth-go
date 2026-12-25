@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"path"
 	"strings"
 	"time"
@@ -35,10 +34,14 @@ type WebConfig struct {
 	// over BaseURL: the sign-in, token and UserInfo addresses are then on
 	// that domain, without the /orgs/{orgId} segment. See WithCustomDomain.
 	CustomDomain string
-	// ClientID is the OAuth client registered for this app. Required.
+	// ClientID is the OAuth client registered for this app. Defaults to
+	// $LUMOAUTH_CLIENT_ID. Required.
 	ClientID string
 	// ClientSecret is required for confidential clients; omit for public
-	// ones, which rely on PKCE alone.
+	// ones, which rely on PKCE alone. When ClientID comes from
+	// $LUMOAUTH_CLIENT_ID and neither ClientSecret nor ClientAuth is set,
+	// the secret comes from $LUMOAUTH_CLIENT_SECRET. The secret of the
+	// environment is never used with a ClientID that you set here.
 	ClientSecret string
 	// SessionSecret is the secret from which the default store derives the
 	// keys that encrypt and sign the session cookie. Use at least 32 random
@@ -108,6 +111,10 @@ type WebConfig struct {
 	// Every instance of the app must load the same key (LoadDPoPSigner), or
 	// a session's tokens stop working after a restart.
 	DPoP *DPoPSigner
+	// TraceparentFunc gives the W3C traceparent value of each request to
+	// LumoAuth; see WithTraceparentFunc. Without it the SDK reads the
+	// OpenTelemetry span of the request's context, or starts a trace.
+	TraceparentFunc TraceparentFunc
 	// UsePAR pushes each sign-in request to LumoAuth first (pushed
 	// authorization requests, RFC 9126) and sends the browser to LumoAuth
 	// with only client_id and request_uri. The parameters then never pass
@@ -177,8 +184,8 @@ type WebAuth struct {
 // NewWebAuth validates configuration and returns a usable WebAuth.
 func NewWebAuth(cfg WebConfig) (*WebAuth, error) {
 	cfg.BaseURL = strings.TrimRight(
-		firstNonEmpty(cfg.BaseURL, os.Getenv(EnvBaseURL), DefaultBaseURL), "/")
-	cfg.Organization = firstNonEmpty(cfg.Organization, os.Getenv(EnvOrgID))
+		firstNonEmpty(cfg.BaseURL, envValue(EnvBaseURL), DefaultBaseURL), "/")
+	cfg.Organization = firstNonEmpty(cfg.Organization, envValue(EnvOrgID))
 	customDomain, err := customDomainFrom(cfg.CustomDomain)
 	if err != nil {
 		return nil, err
@@ -193,7 +200,15 @@ func NewWebAuth(cfg WebConfig) (*WebAuth, error) {
 		return nil, NewConfigError("Organization is required (or set LUMOAUTH_ORG_ID), unless CustomDomain is set")
 	}
 	if cfg.ClientID == "" {
-		return nil, NewConfigError("ClientID is required")
+		// The application of the environment: its ID, and its secret when
+		// the configuration names no other client authentication.
+		cfg.ClientID = envValue(EnvClientID)
+		if cfg.ClientID != "" && cfg.ClientSecret == "" && cfg.ClientAuth == nil {
+			cfg.ClientSecret = envValue(EnvClientSecret)
+		}
+	}
+	if cfg.ClientID == "" {
+		return nil, NewConfigError("ClientID is required (or set LUMOAUTH_CLIENT_ID)")
 	}
 	if cfg.SessionSecret == "" && cfg.Store == nil {
 		return nil, NewConfigError("SessionSecret is required (use at least 32 random bytes), unless Store is set")
@@ -286,6 +301,7 @@ func NewWebAuth(cfg WebConfig) (*WebAuth, error) {
 		skipCertValidation: cfg.SkipCertValidation,
 		userAgent:          userAgent(),
 		dpop:               cfg.DPoP,
+		traceparentFunc:    cfg.TraceparentFunc,
 	})
 
 	return &WebAuth{cfg: cfg, store: store, client: client}, nil
@@ -327,6 +343,7 @@ func (w *WebAuth) ClientForRequest(req *http.Request) (*Client, error) {
 		skipCertValidation: w.cfg.SkipCertValidation,
 		userAgent:          userAgent(),
 		dpop:               w.cfg.DPoP,
+		traceparentFunc:    w.cfg.TraceparentFunc,
 	}), nil
 }
 
@@ -457,7 +474,7 @@ func (w *WebAuth) handleLogin(rw http.ResponseWriter, req *http.Request) {
 	if w.cfg.UsePAR {
 		pushed, err := w.client.Auth.PushAuthorizationRequest(req.Context(), params, w.clientAuth())
 		if err != nil {
-			http.Error(rw, "could not push the authorization request: "+err.Error(), http.StatusBadGateway)
+			writeSignInFailure(rw, req, "the pushed authorization request", err)
 			return
 		}
 		params = AuthorizationURLParams{ClientID: w.cfg.ClientID, RequestURI: pushed.RequestURI}
@@ -495,7 +512,7 @@ func (w *WebAuth) handleCallback(rw http.ResponseWriter, req *http.Request) {
 			ClientID: w.cfg.ClientID, ExpectedState: flow.State,
 		})
 		if err != nil {
-			http.Error(rw, "the authorization response could not be verified: "+err.Error(), http.StatusBadRequest)
+			writeAuthorizationResponseFailure(rw, req, err)
 			return
 		}
 		if answer.Error != "" {
@@ -537,14 +554,21 @@ func (w *WebAuth) handleCallback(rw http.ResponseWriter, req *http.Request) {
 		exchange.ClientID, exchange.ClientSecret = w.cfg.ClientID, w.cfg.ClientSecret
 	}
 	token, err := w.client.Auth.ExchangeCode(req.Context(), exchange)
+	if err == nil && token.AccessToken == "" {
+		err = NewValidationError("the token answer has no access token")
+	}
 	if err != nil {
-		http.Error(rw, "token exchange failed: "+err.Error(), http.StatusBadGateway)
+		writeSignInFailure(rw, req, "the token request of the sign-in callback", err)
 		return
 	}
 
 	info, err := w.client.Auth.UserInfo(req.Context(), token.AccessToken)
+	if err == nil && info.Sub == "" {
+		err = NewValidationError("the userinfo answer names no user")
+	}
 	if err != nil {
-		http.Error(rw, "userinfo failed: "+err.Error(), http.StatusBadGateway)
+		// Nobody is signed in without the user.
+		writeSignInFailure(rw, req, "the userinfo request of the sign-in callback", err)
 		return
 	}
 
@@ -831,6 +855,11 @@ func (w *WebAuth) Tokens(req *http.Request) (*SessionTokens, error) {
 // RefreshSession renews an expired access token using the stored refresh
 // token and writes the result back to the session. It reports whether a
 // refresh actually happened.
+//
+// An error leaves the session as it was. When ErrorCode(err) is
+// "invalid_grant", LumoAuth refused the refresh token: the sign-in is over,
+// so answer 401 or send the user to the login route. For every other error
+// call WriteCheckError, which answers 503 or 502.
 func (w *WebAuth) RefreshSession(rw http.ResponseWriter, req *http.Request) (bool, error) {
 	tokens, err := w.Tokens(req)
 	if err != nil {
@@ -849,6 +878,10 @@ func (w *WebAuth) RefreshSession(rw http.ResponseWriter, req *http.Request) (boo
 	refreshed, err := w.client.Auth.RefreshToken(req.Context(), refresh)
 	if err != nil {
 		return false, err
+	}
+	if refreshed.AccessToken == "" {
+		// An answer without a token must not replace the tokens of the session.
+		return false, NewValidationError("the answer of the refresh has no access token")
 	}
 
 	updated := tokensFromResponse(refreshed)

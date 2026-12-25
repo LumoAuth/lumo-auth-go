@@ -127,7 +127,7 @@ func TestContractErrorCodes(t *testing.T) {
 		CodeError: true, CodeAPI: true, CodeAuthentication: true, CodePermissionDenied: true,
 		CodeNotFound: true, CodeRateLimited: true, CodeValidation: true, CodeConfig: true,
 		CodeNetwork: true, CodeApprovalDenied: true, CodeApprovalTimeout: true, CodeApprovalNotDelivered: true,
-		CodeBudgetExceeded: true,
+		CodeBudgetExceeded: true, CodeLimitExceeded: true, CodeTooManyPendingApprovals: true,
 	}
 	for _, e := range contract.Errors {
 		if !codes[e.Code] {
@@ -193,13 +193,15 @@ func TestContractBodyCodeMap(t *testing.T) {
 	}
 
 	sentinels := map[string]error{
-		"LumoAuthError":                 ErrLumoAuth,
-		"LumoAuthApiError":              ErrAPI,
-		"LumoAuthAuthenticationError":   ErrAuthentication,
-		"LumoAuthPermissionDeniedError": ErrPermissionDenied,
-		"LumoAuthNotFoundError":         ErrNotFound,
-		"LumoAuthRateLimitError":        ErrRateLimited,
-		"LumoAuthBudgetExceededError":   ErrBudgetExceeded,
+		"LumoAuthError":                        ErrLumoAuth,
+		"LumoAuthApiError":                     ErrAPI,
+		"LumoAuthAuthenticationError":          ErrAuthentication,
+		"LumoAuthPermissionDeniedError":        ErrPermissionDenied,
+		"LumoAuthNotFoundError":                ErrNotFound,
+		"LumoAuthRateLimitError":               ErrRateLimited,
+		"LumoAuthBudgetExceededError":          ErrBudgetExceeded,
+		"LumoAuthLimitExceededError":           ErrLimitExceeded,
+		"LumoAuthTooManyPendingApprovalsError": ErrTooManyPendingApprovals,
 	}
 	classes := map[string]int{}
 	for i, e := range contract.Errors {
@@ -242,6 +244,20 @@ func TestContractBodyCodeMap(t *testing.T) {
 						t.Errorf("%s in %q at %d: errors.As(*BudgetError) = false", bodyCode, field, status)
 					} else if status == 429 && typed.RetryAfter != 7*time.Second {
 						t.Errorf("%s in %q: RetryAfter = %v, want 7s", bodyCode, field, typed.RetryAfter)
+					}
+				case "LimitError":
+					var typed *LimitError
+					if !errors.As(err, &typed) {
+						t.Errorf("%s in %q at %d: errors.As(*LimitError) = false", bodyCode, field, status)
+					} else if typed.Message != "refused" || (status == 429 && typed.RetryAfter != 7*time.Second) {
+						t.Errorf("%s in %q at %d: message %q, RetryAfter %v", bodyCode, field, status, typed.Message, typed.RetryAfter)
+					}
+				case "PendingApprovalsError":
+					var typed *PendingApprovalsError
+					if !errors.As(err, &typed) {
+						t.Errorf("%s in %q at %d: errors.As(*PendingApprovalsError) = false", bodyCode, field, status)
+					} else if typed.Message != "refused" || (status == 429 && typed.RetryAfter != 7*time.Second) {
+						t.Errorf("%s in %q at %d: message %q, RetryAfter %v", bodyCode, field, status, typed.Message, typed.RetryAfter)
 					}
 				case "APIError":
 					var typed *APIError

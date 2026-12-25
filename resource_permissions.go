@@ -21,7 +21,7 @@ type CheckOptions struct {
 	// it as the request's subject, {"type": "user", "id": UserID}.
 	//
 	// Asking about someone other than yourself needs the authz:check scope
-	// (on the API key or the access token) or the authz.check permission.
+	// (on the API key or the access token).
 	// Without it the server answers 403 INSUFFICIENT_PERMISSIONS; an unknown
 	// ID gets 404 SUBJECT_NOT_FOUND. Leave it empty to check the caller.
 	UserID string

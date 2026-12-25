@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // McpResource covers secured MCP servers. Token exchanges the caller's
@@ -161,8 +163,15 @@ func (r *McpResource) AuthorizeTool(ctx context.Context, params McpToolAuthorize
 	return &decision, nil
 }
 
+// maxMcpIdentifierBytes is LumoAuth's limit for the server ID and for the
+// tool name of an MCP tool authorization. LumoAuth counts the bytes of the
+// UTF-8 text, so a name with letters outside ASCII reaches the limit with
+// fewer than 80 characters.
+const maxMcpIdentifierBytes = 80
+
 // validateMcpToolTarget checks a registered MCP server ID and a tool name
-// before they reach the wire.
+// before they reach the wire. It returns an error for a value that LumoAuth
+// does not accept, and it never shortens one.
 func validateMcpToolTarget(serverID, tool string) error {
 	if serverID == "" {
 		return NewValidationError(`a server ID is required: pass the registered MCP server ID, e.g. "mcp_0123456789abcdef01234567"`)
@@ -177,10 +186,37 @@ func validateMcpToolTarget(serverID, tool string) error {
 	if strings.ContainsAny(tool, "/:#*") {
 		return validationErrorf("invalid tool name %q: it must not contain '/', ':', '#' or '*'", tool)
 	}
-	if len([]rune(tool)) > 80 {
-		return validationErrorf("the tool name is %d characters long; the limit is 80", len([]rune(tool)))
+	if len(serverID) > maxMcpIdentifierBytes {
+		return validationErrorf("the MCP server ID is %d bytes long in UTF-8; the limit is %d",
+			len(serverID), maxMcpIdentifierBytes)
+	}
+	if len(tool) > maxMcpIdentifierBytes {
+		return validationErrorf("the tool name is %d bytes long in UTF-8; the limit is %d",
+			len(tool), maxMcpIdentifierBytes)
+	}
+	if hasControlOrInvalidUTF8(serverID) {
+		return NewValidationError("the MCP server ID holds a control character or text that is not UTF-8")
+	}
+	if hasControlOrInvalidUTF8(tool) {
+		return NewValidationError("the tool name holds a control character (a line break or a tab, for example) " +
+			"or text that is not UTF-8")
 	}
 	return nil
+}
+
+// hasControlOrInvalidUTF8 reports whether value holds a character of the
+// Unicode category Cc (U+0000 to U+001F, U+007F to U+009F) or bytes that are
+// not UTF-8. LumoAuth accepts neither in an MCP identifier.
+func hasControlOrInvalidUTF8(value string) bool {
+	if !utf8.ValidString(value) {
+		return true
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // callMcpDecision sends a per-tool question. A 403 whose JSON body has

@@ -245,6 +245,13 @@ type TokenResponse struct {
 	// LumoAuth granted, when the request asked for some. Members that the
 	// SDK does not model are kept.
 	AuthorizationDetails []map[string]any `json:"authorization_details,omitempty"`
+	// GrantID names the grant of a JIT token (the answer of Jit.Token): the
+	// value that Jit.Redeem takes when the agent redeems a use with its own
+	// credential. Empty in other token answers.
+	GrantID string `json:"grant_id,omitempty"`
+	// MaxUses is how often the grant of a JIT token may be redeemed. It is 0
+	// for a grant without a use count, and in other token answers.
+	MaxUses int `json:"max_uses,omitempty"`
 }
 
 // Scopes splits the space-separated Scope field.
@@ -320,6 +327,11 @@ type AgentAskResult struct {
 	DecidedBy string         `json:"decided_by,omitempty"`
 	AuditID   string         `json:"audit_id,omitempty"`
 	Context   map[string]any `json:"context,omitempty"`
+	// ActionID is the id of the signed action record of this answer
+	// ("act_" and 24 hexadecimal characters). Send it as
+	// ToolCallReceipt.ActionID after the call, so that the report is joined
+	// to this decision. "" when the server did not send one.
+	ActionID string `json:"action_id,omitempty"`
 
 	// Raw is the complete decoded decision.
 	Raw map[string]any `json:"-"`
@@ -488,6 +500,8 @@ type JitTask struct {
 	TaskID        string `json:"task_id"`
 	CaepSessionID string `json:"caep_session_id,omitempty"`
 	ExpiresAt     string `json:"expires_at,omitempty"`
+	// ParentTaskID is the task that this task is a step of, or "".
+	ParentTaskID string `json:"parent_task_id,omitempty"`
 
 	// Raw is the complete decoded response.
 	Raw map[string]any `json:"-"`
@@ -532,11 +546,12 @@ func (r *JitRequest) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(data, &r.Raw)
 }
 
-// Approved reports whether the request has been granted.
-func (r *JitRequest) Approved() bool { return r.Status == JitStatusApproved }
+// Approved reports whether the request has been granted: the status is
+// exactly "approved". Every other status, also an unknown one, is false.
+func (r *JitRequest) Approved() bool { return r != nil && r.Status == JitStatusApproved }
 
 // Pending reports whether the request is still awaiting a decision.
-func (r *JitRequest) Pending() bool { return r.Status == JitStatusPending }
+func (r *JitRequest) Pending() bool { return r != nil && r.Status == JitStatusPending }
 
 // JIT request statuses.
 const (
@@ -613,10 +628,56 @@ type ApprovalResult struct {
 	ExpiresAt   string         `json:"expires_at,omitempty"`
 	RespondedAt string         `json:"responded_at,omitempty"`
 	ApprovedBy  *Approver      `json:"approved_by,omitempty"`
+	// Delivery lists where Create sent the request: "push", "slack",
+	// "discord", or "inbox" (the owner's approvals inbox).
+	Delivery []string `json:"delivery,omitempty"`
+	// ApprovalURL is the page where the agent's owner answers a request
+	// that was made without OnBehalfOf. It holds no credential; show it to
+	// the person who runs the agent.
+	ApprovalURL string `json:"approval_url,omitempty"`
+	// ExpiresIn is how long the request stays open, in seconds, as Create
+	// answered it.
+	ExpiresIn int `json:"expires_in,omitempty"`
+	// MaxUses is how often the approval may be redeemed (see Redeem).
+	MaxUses int `json:"max_uses,omitempty"`
+	// UsesRemaining is how often the approval can still be redeemed. It is
+	// nil when the answer does not hold the value; Status holds it.
+	UsesRemaining *int `json:"uses_remaining,omitempty"`
+	// RedeemableUntil is until when an approved request can be redeemed.
+	RedeemableUntil string `json:"redeemable_until,omitempty"`
+	// AuthorizationDetails are the facts of the request, as LumoAuth stored
+	// them.
+	AuthorizationDetails map[string]any `json:"authorization_details,omitempty"`
+	// Redemption is the use that Require redeemed before it returned: its
+	// number, the uses that remain and the time until which they can be
+	// redeemed. It is nil in the result of every other call, and with
+	// WaitOptions.NoRedeem.
+	Redemption *ApprovalRedemption `json:"-"`
 }
 
-// Approved reports whether a human approved the action.
+// Approved reports whether a human approved the action: the status is
+// exactly "approved". Every other status, also an unknown one, is false.
 func (r *ApprovalResult) Approved() bool { return r != nil && r.Status == ApprovalApproved }
+
+// UnmarshalJSON decodes an approval and reads its status strictly: a status
+// that is missing, null or not a JSON string gives Status "". Such an answer
+// is never an approval.
+func (r *ApprovalResult) UnmarshalJSON(data []byte) error {
+	type alias ApprovalResult
+	aux := struct {
+		*alias
+		Status json.RawMessage `json:"status"`
+	}{alias: (*alias)(r)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	var status string
+	if len(aux.Status) > 0 && json.Unmarshal(aux.Status, &status) != nil {
+		status = ""
+	}
+	r.Status = status
+	return nil
+}
 
 // ── MCP ───────────────────────────────────────────────────────────────
 

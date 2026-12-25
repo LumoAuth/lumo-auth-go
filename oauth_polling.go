@@ -307,6 +307,8 @@ func (r *AuthResource) pollToken(ctx context.Context, grantType, codeField, code
 	if err := opts.ClientAuth.validate(requireCredential); err != nil {
 		return nil, err
 	}
+	// One trace for every poll.
+	ctx = r.http.traceContext(ctx)
 	clock := r.pollClock()
 	interval := opts.Interval
 	if interval == 0 {

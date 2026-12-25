@@ -29,10 +29,12 @@ type ConfidentialClient interface {
 // the code, and the agent exchanges the person's access token.
 type DelegationApplication struct {
 	// ClientID is the application's client ID, never the agent's agt_… ID.
-	// Required.
+	// Defaults to $LUMOAUTH_CLIENT_ID. Required.
 	ClientID string
 	// ClientSecret is the application's secret; leave it empty for a public
-	// application (PKCE alone).
+	// application (PKCE alone). When ClientID comes from
+	// $LUMOAUTH_CLIENT_ID and ClientSecret is empty, the secret comes from
+	// $LUMOAUTH_CLIENT_SECRET.
 	ClientSecret string
 	// RedirectURI is one of the application's registered redirect URIs,
 	// where your callback receives the code. Required.
@@ -73,8 +75,8 @@ var ErrDelegationNotRevoked = errors.New("lumoauth: the delegation was forgotten
 // For example:
 //
 //	chain, err := lumoauth.NewDelegationChainForApplication(agent, lumoauth.DelegationApplication{
-//	    ClientID:      os.Getenv("APP_CLIENT_ID"),
-//	    ClientSecret:  os.Getenv("APP_CLIENT_SECRET"),
+//	    ClientID:      os.Getenv("LUMOAUTH_CLIENT_ID"),
+//	    ClientSecret:  os.Getenv("LUMOAUTH_CLIENT_SECRET"),
 //	    RedirectURI:   "https://app.example.com/agent/callback",
 //	    OfflineAccess: true,
 //	})
@@ -127,7 +129,14 @@ type pendingConsent struct {
 // an agent's ID, or without an absolute redirect URI.
 func NewDelegationChainForApplication(agent TokenSource, app DelegationApplication) (*DelegationChain, error) {
 	if app.ClientID == "" {
-		return nil, NewConfigError("DelegationApplication.ClientID (the application's client ID) is required")
+		// The application of the environment: its ID with its secret.
+		app.ClientID = envValue(EnvClientID)
+		if app.ClientID != "" && app.ClientSecret == "" {
+			app.ClientSecret = envValue(EnvClientSecret)
+		}
+	}
+	if app.ClientID == "" {
+		return nil, NewConfigError("DelegationApplication.ClientID (the application's client ID) is required: set it, or LUMOAUTH_CLIENT_ID")
 	}
 	if isAgentID(app.ClientID) {
 		return nil, NewConfigError("DelegationApplication.ClientID is an agent's ID: " + agentIDConsentRefusal)
@@ -173,6 +182,8 @@ func newDelegationChain(agent TokenSource) *DelegationChain {
 		configErr:    configErr,
 		orgID:        agent.OrgID(),
 		userAgent:    userAgent(),
+
+		traceparentFunc: traceparentFuncOf(agent),
 	}
 	chain.client = newClient(&cfg)
 	chain.resource = chain.client.Delegation
@@ -385,6 +396,8 @@ func (c *DelegationChain) Exchange(ctx context.Context, sessionID string, scopes
 // https URL in resource becomes the delegated token's `aud`. The result
 // replaces the session's cached delegated token.
 func (c *DelegationChain) ExchangeForResource(ctx context.Context, sessionID, resource string, scopes ...string) (string, error) {
+	// One trace for the refresh, the agent's token request and the exchange.
+	ctx = c.client.http.traceContext(ctx)
 	user, err := c.ensureUserToken(ctx, sessionID)
 	if err != nil {
 		return "", err
@@ -422,6 +435,7 @@ func (c *DelegationChain) DelegatedToken(ctx context.Context, sessionID string) 
 // Do makes a request with a session's delegated token, exchanging for one
 // first if needed, and decodes the JSON response into out (nil to discard).
 func (c *DelegationChain) Do(ctx context.Context, sessionID, method, path string, body, out any) error {
+	ctx = c.client.http.traceContext(ctx)
 	token, err := c.DelegatedToken(ctx, sessionID)
 	if err != nil {
 		return err
@@ -435,6 +449,7 @@ func (c *DelegationChain) Do(ctx context.Context, sessionID, method, path string
 // DoRaw is Do without response handling: the caller owns the
 // *http.Response and must close its body.
 func (c *DelegationChain) DoRaw(ctx context.Context, sessionID, method, path string, body any) (*http.Response, error) {
+	ctx = c.client.http.traceContext(ctx)
 	token, err := c.DelegatedToken(ctx, sessionID)
 	if err != nil {
 		return nil, err
@@ -462,6 +477,7 @@ func (c *DelegationChain) DelegateToSubAgentForResource(ctx context.Context, ses
 	if subAgentToken == "" {
 		return "", NewValidationError("the sub-agent's own access token is required")
 	}
+	ctx = c.client.http.traceContext(ctx)
 	ourToken, err := c.DelegatedToken(ctx, sessionID)
 	if err != nil {
 		return "", err

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Access-token verification for resource servers — MCP servers in
@@ -57,9 +58,42 @@ type AccessTokenClaims struct {
 	// (RFC 9396 authorization_details), when it has some. Members that the
 	// SDK does not model are kept.
 	AuthorizationDetails []map[string]any `json:"authorization_details,omitempty"`
+	// Roles are the role slugs of the `roles` claim, when the token carries
+	// them as a list of strings.
+	Roles []string `json:"-"`
 
 	// Raw is every claim in the token, including ones not modelled above.
 	Raw map[string]any `json:"-"`
+}
+
+// agentSubjectPrefix starts the `sub` of an agent's own token.
+const agentSubjectPrefix = "agent_"
+
+// AgentID returns the id of the agent that the token names ("agt_..."), or
+// "" when it names none. It is the agent_id claim; without that claim it is
+// taken from the subject of an agent's own token, and for a delegated token
+// from the actor that acts for the subject.
+func (c *AccessTokenClaims) AgentID() string {
+	if id, ok := c.Raw["agent_id"].(string); ok && id != "" {
+		return id
+	}
+	if c.IsAgent && strings.HasPrefix(c.Subject, agentSubjectPrefix) {
+		return strings.TrimPrefix(c.Subject, agentSubjectPrefix)
+	}
+	if c.Act != nil && strings.HasPrefix(c.Act.Subject, agentSubjectPrefix) {
+		return strings.TrimPrefix(c.Act.Subject, agentSubjectPrefix)
+	}
+	return ""
+}
+
+// HasRole reports whether the token's roles claim names a role.
+func (c *AccessTokenClaims) HasRole(role string) bool {
+	for _, granted := range c.Roles {
+		if granted == role {
+			return true
+		}
+	}
+	return false
 }
 
 // ActorClaim is one link of a delegation chain (`act`).
@@ -169,6 +203,10 @@ const (
 	// with use_dpop_nonce and the expected value in DPoP-Nonce (RFC 9449
 	// §9); RequireAccessToken does this.
 	TokenRejectedDPoPNonce = "dpop_nonce"
+	// TokenRejectedScope: a valid token that lacks a scope of
+	// AccessTokenVerifyOptions.RequiredScopes. RequireAccessToken answers it
+	// with 403 insufficient_scope.
+	TokenRejectedScope = "insufficient_scope"
 	// TokenRejectedState: a verified authorization response whose state is
 	// not the one that the sign-in sent (VerifyAuthorizationResponse).
 	TokenRejectedState = "state_mismatch"
@@ -305,20 +343,45 @@ var defaultReplayCache = &MemoryReplayCache{maxSize: 100_000}
 // AccessTokenVerifyOptions configures VerifyAccessToken.
 type AccessTokenVerifyOptions struct {
 	// Issuer is the organization's issuer URL, e.g.
-	// "https://app.lumoauth.dev/orgs/acme-corp/api/v1". Required unless
-	// CustomDomain is set.
+	// "https://app.lumoauth.dev/orgs/acme-corp/api/v1". Set it, or OrgID,
+	// or CustomDomain. RequireAccessToken can also take the organization
+	// from the environment.
 	Issuer string
+	// OrgID is the organization's slug. When Issuer and CustomDomain are
+	// empty, the issuer is IssuerFor(BaseURL, OrgID).
+	OrgID string
+	// BaseURL is the address of the LumoAuth deployment, used with OrgID.
+	// The default is DefaultBaseURL.
+	BaseURL string
 	// CustomDomain is the organization's custom domain, for example
 	// "auth.acme.com". When it is set, the trusted issuer is the bare
 	// domain ("https://auth.acme.com") and Issuer is not used: a token
 	// that names the platform issuer is refused. The keys are read from
 	// the domain's discovery document. The value follows the rules of
 	// WithCustomDomain; an invalid one is a *ConfigError from
-	// VerifyAccessToken. The environment is not read.
+	// VerifyAccessToken. VerifyAccessToken does not read the environment;
+	// RequireAccessToken reads LUMOAUTH_CUSTOM_DOMAIN when no organization
+	// is set.
 	CustomDomain string
-	// Resource is this server's resource URI — the value the MCP server is
-	// registered with and the token's `aud` must name. Required.
+	// Resource is the audience of this API: its Resource URI, the value
+	// that a client sends as `resource` when it asks for a token and that
+	// the token's `aud` must name. For a registered MCP server it is the
+	// server's Resource URI. Required: a token for another resource is
+	// refused, whoever signed it, and no setting switches this check off.
+	// RequireAccessToken reads LUMOAUTH_AUDIENCE when the field is empty.
 	Resource string
+	// RequiredScopes are scopes that every token must carry. They are
+	// compared exactly. A valid token that lacks one is refused with the
+	// reason TokenRejectedScope; RequireAccessToken answers it with 403
+	// insufficient_scope.
+	RequiredScopes []string
+	// PublicOrigin is the address under which clients reach this API, for
+	// example "https://api.acme.com". RequireAccessToken builds the URL of
+	// a DPoP proof check (htu) from it and the path of the request. Set it
+	// when the application sits behind a proxy or a load balancer. Without
+	// it the URL comes from the request's Host header and scheme (see
+	// DPoPRequestFromHTTP). VerifyAccessToken does not read it: set DPoP.URL.
+	PublicOrigin string
 	// JWKS supplies the issuer's keys directly. When nil, the keys are
 	// fetched through the issuer's discovery document and cached (KeyCache,
 	// or a process-wide cache per issuer), with one refetch on an unknown
@@ -329,9 +392,28 @@ type AccessTokenVerifyOptions struct {
 	// HTTPClient fetches discovery and keys. Defaults to a 30s-timeout
 	// client.
 	HTTPClient *http.Client
-	// ClockSkew tolerated on exp, nbf and the proof's iat. The default (0)
-	// means 60 seconds; a negative value means no tolerance.
+	// ClockSkew is the tolerance on exp and nbf. The default (0) means 60
+	// seconds, which is also the largest value: a larger one is a
+	// *ConfigError. A negative value means no tolerance. The window of a
+	// DPoP proof is a separate value: see DPoPMaxAge.
 	ClockSkew time.Duration
+	// DPoPMaxAge is how old the iat of a DPoP proof may be. The default (0)
+	// means 60 seconds. The largest value is 300 seconds, which is
+	// LumoAuth's own; a larger or a negative one is a *ConfigError. A proof
+	// whose iat lies more than 60 seconds in the future is always refused.
+	// The verifier keeps the jti of an accepted proof for longer than the
+	// whole time in which the proof is accepted.
+	DPoPMaxAge time.Duration
+	// ResourceMetadataURL is the address of this API's protected resource
+	// metadata (RFC 9728), for example
+	// "https://api.acme.com/.well-known/oauth-protected-resource". When it
+	// is set, RequireAccessToken writes it into the WWW-Authenticate
+	// challenge of a refused request as resource_metadata, so that a client
+	// finds the authorization server. VerifyAccessToken does not read it.
+	ResourceMetadataURL string
+
+	// now replaces the clock in tests.
+	now func() time.Time
 	// RequireDPoP rejects tokens that are not sender-constrained. Set it
 	// when the MCP server is registered with "Require DPoP".
 	RequireDPoP bool
@@ -350,16 +432,46 @@ type AccessTokenVerifyOptions struct {
 	DPoPNonce func(r *http.Request) string
 }
 
-// Verification windows shared with the server.
+// Verification windows of a resource server.
 const (
+	// defaultTokenClockSkew is the tolerance on exp and nbf, and the
+	// largest value that ClockSkew accepts.
 	defaultTokenClockSkew = 60 * time.Second
-	// dpopProofMaxAge is how far in the past a proof's iat may lie.
-	dpopProofMaxAge = 300 * time.Second
-	// dpopProofMaxFuture is how far in the future a proof's iat may lie.
-	dpopProofMaxFuture = 60 * time.Second
-	// dpopReplayTTL is how long a proof jti is remembered.
-	dpopReplayTTL = 300 * time.Second
+	// dpopProofWindow is how far a proof's iat may lie in the future, and
+	// the default of how far it may lie in the past (DPoPMaxAge).
+	dpopProofWindow = 60 * time.Second
+	// dpopMaxAgeLimit is the largest DPoPMaxAge: LumoAuth's own value.
+	dpopMaxAgeLimit = 300 * time.Second
+	// dpopReplayMargin is added to the time in which a proof is accepted,
+	// to get the time for which its jti is remembered.
+	dpopReplayMargin = 30 * time.Second
+	// The jti of a DPoP proof has 16 to 512 characters, as at LumoAuth.
+	dpopJTIMinChars = 16
+	dpopJTIMaxChars = 512
 )
+
+// dpopMaxAge returns how old a proof's iat may be, or a *ConfigError for a
+// value that is negative or above the limit. An option never widens the
+// window beyond LumoAuth's own.
+func (o AccessTokenVerifyOptions) dpopMaxAge() (time.Duration, error) {
+	switch {
+	case o.DPoPMaxAge == 0:
+		return dpopProofWindow, nil
+	case o.DPoPMaxAge < 0 || o.DPoPMaxAge > dpopMaxAgeLimit:
+		return 0, NewConfigError("DPoPMaxAge must be between 1 and 300 seconds: a longer time accepts a proof that was captured long before")
+	default:
+		return o.DPoPMaxAge, nil
+	}
+}
+
+// dpopReplayTTL is how long the jti of a proof is remembered. A proof is
+// accepted from iat-60s (a clock that runs ahead) to iat+maxAge, so the
+// time between its first and its last possible use is maxAge plus the
+// future window. The cache keeps the jti for longer than that: a proof
+// cannot be used a second time.
+func dpopReplayTTL(maxAge time.Duration) time.Duration {
+	return maxAge + dpopProofWindow + dpopReplayMargin
+}
 
 // VerifyAccessToken verifies a LumoAuth access token for this resource and
 // returns its claims.
@@ -370,28 +482,35 @@ const (
 //	    DPoP:     lumoauth.DPoPRequestFromHTTP(r),
 //	})
 //
-// It checks, in order: the compact JWS shape; the `typ` header (at+jwt);
-// the algorithm (RSA and EC families only — HMAC and none are refused, and
-// the algorithm must match the published key); `iss`; the signature; `exp`
-// and `nbf`; `aud` contains Resource; `token_use` is not "test"; and, for a
-// token with cnf.jkt, the DPoP proof: scheme, signature, htm/htu, iat
-// window, ath, key thumbprint and jti replay.
+// It checks, in order: the compact JWS shape; the `typ` header (exactly
+// at+jwt, so an ID token or a transaction token is refused); the algorithm
+// (RSA and EC families only — HMAC and none are refused, and the algorithm
+// must match the published key); `iss`; the signature; `exp` and `nbf`;
+// `aud` contains Resource; `token_use` is not "test"; for a token with
+// cnf.jkt, the DPoP proof: scheme, signature, htm/htu, iat within 60
+// seconds, ath, key thumbprint and jti replay; and RequiredScopes.
+//
+// The check is local. It never asks UserInfo or another endpoint whether a
+// token is valid, and a token that is not a JWT is refused.
 //
 // Failures are a *ValidationError whose Reason is a TokenRejected*
-// constant. Fetch failures are *NetworkError or *APIError.
+// constant. Fetch failures are *NetworkError or *APIError. Options that are
+// not valid (no Resource, no issuer, a ClockSkew above 60 seconds) are a
+// *ConfigError.
 func VerifyAccessToken(ctx context.Context, token string, opts AccessTokenVerifyOptions) (*AccessTokenClaims, error) {
 	issuer, discoveryURL, err := opts.trustedIssuer()
 	if err != nil {
 		return nil, err
 	}
 	if opts.Resource == "" {
-		return nil, NewConfigError("Resource is required to verify an access token")
+		return nil, NewConfigError(missingAudienceMessage)
 	}
-	skew := opts.ClockSkew
-	if skew == 0 {
-		skew = defaultTokenClockSkew
-	} else if skew < 0 {
-		skew = 0
+	skew, err := opts.clockSkew()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := opts.dpopMaxAge(); err != nil {
+		return nil, err
 	}
 
 	parts := strings.Split(token, ".")
@@ -403,7 +522,7 @@ func VerifyAccessToken(ctx context.Context, token string, opts AccessTokenVerify
 		return nil, rejectToken(TokenRejectedMalformed, err.Error())
 	}
 	typ, _ := header["typ"].(string)
-	if typ != "at+jwt" && typ != "application/at+jwt" {
+	if typ != "at+jwt" {
 		return nil, rejectToken(TokenRejectedType,
 			fmt.Sprintf("unexpected token type %q: expected at+jwt", typ))
 	}
@@ -457,8 +576,12 @@ func VerifyAccessToken(ctx context.Context, token string, opts AccessTokenVerify
 		return nil, rejectToken(TokenRejectedMalformed, "could not decode the token claims: "+err.Error())
 	}
 	claims.Raw = claimsMap
+	claims.Roles, _ = stringsOnly(claimsMap["roles"])
 
 	now := time.Now()
+	if opts.now != nil {
+		now = opts.now()
+	}
 	if claims.Expires == 0 {
 		return nil, rejectToken(TokenRejectedExpired, "the token has no exp claim")
 	}
@@ -485,12 +608,67 @@ func VerifyAccessToken(ctx context.Context, token string, opts AccessTokenVerify
 			return nil, rejectToken(TokenRejectedDPoPRequired,
 				"this resource requires DPoP-bound tokens, and the token has no cnf.jkt")
 		}
+		if err := requireScopes(&claims, opts.RequiredScopes); err != nil {
+			return nil, err
+		}
 		return &claims, nil
 	}
-	if err := verifyDPoPBinding(token, claims.Confirmation.JKT, opts, skew, now); err != nil {
+	if err := verifyDPoPBinding(token, claims.Confirmation.JKT, opts, now); err != nil {
+		return nil, err
+	}
+	if err := requireScopes(&claims, opts.RequiredScopes); err != nil {
 		return nil, err
 	}
 	return &claims, nil
+}
+
+// missingAudienceMessage is the configuration error of a verifier without
+// an audience.
+const missingAudienceMessage = "an audience is required to verify access tokens. Set it to the Resource URI of this API: " +
+	"pass AccessTokenVerifyOptions.Resource, or set LUMOAUTH_AUDIENCE for RequireAccessToken. " +
+	"There is no default audience, because a token for another API must be refused"
+
+// clockSkew returns the tolerance on exp and nbf, or a *ConfigError for a
+// value above the 60 seconds that a resource server may allow.
+func (o AccessTokenVerifyOptions) clockSkew() (time.Duration, error) {
+	switch {
+	case o.ClockSkew == 0:
+		return defaultTokenClockSkew, nil
+	case o.ClockSkew < 0:
+		return 0, nil
+	case o.ClockSkew > defaultTokenClockSkew:
+		return 0, NewConfigError("ClockSkew must be 60 seconds or less: a longer tolerance accepts tokens that have expired")
+	default:
+		return o.ClockSkew, nil
+	}
+}
+
+// requireScopes refuses a verified token that lacks a required scope.
+func requireScopes(claims *AccessTokenClaims, required []string) error {
+	for _, scope := range required {
+		if !claims.HasScope(scope) {
+			return rejectToken(TokenRejectedScope, fmt.Sprintf("the access token does not carry the required scope %q", scope))
+		}
+	}
+	return nil
+}
+
+// stringsOnly reads a claim that is a list of strings. A value of another
+// shape gives nil and false: a claim is never coerced.
+func stringsOnly(value any) ([]string, bool) {
+	list, ok := value.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([]string, 0, len(list))
+	for _, item := range list {
+		text, isString := item.(string)
+		if !isString {
+			return nil, false
+		}
+		out = append(out, text)
+	}
+	return out, true
 }
 
 // accessTokenAlgAllowed lists the JWS algorithms a LumoAuth access token
@@ -537,7 +715,7 @@ func accessTokenKey(ctx context.Context, kid, discoveryURL, issuer string, opts 
 }
 
 // verifyDPoPBinding checks the proof that accompanies a bound token.
-func verifyDPoPBinding(token, jkt string, opts AccessTokenVerifyOptions, skew time.Duration, now time.Time) error {
+func verifyDPoPBinding(token, jkt string, opts AccessTokenVerifyOptions, now time.Time) error {
 	req := opts.DPoP
 	if req == nil {
 		return rejectToken(TokenRejectedDPoPRequired,
@@ -629,8 +807,13 @@ func verifyDPoPBinding(token, jkt string, opts AccessTokenVerifyOptions, skew ti
 	if !ok {
 		return rejectToken(TokenRejectedDPoPProof, "the DPoP proof has no iat claim")
 	}
-	if iat > now.Add(dpopProofMaxFuture+skew).Unix() || iat < now.Add(-dpopProofMaxAge-skew).Unix() {
-		return rejectToken(TokenRejectedDPoPProof, "the DPoP proof iat is outside the accepted window")
+	maxAge, err := opts.dpopMaxAge()
+	if err != nil {
+		return err
+	}
+	if iat > now.Add(dpopProofWindow).Unix() || iat < now.Add(-maxAge).Unix() {
+		return rejectToken(TokenRejectedDPoPProof, fmt.Sprintf(
+			"the DPoP proof iat is more than %d seconds old or more than 60 seconds ahead", int(maxAge/time.Second)))
 	}
 	ath, _ := claims["ath"].(string)
 	if ath == "" {
@@ -639,9 +822,12 @@ func verifyDPoPBinding(token, jkt string, opts AccessTokenVerifyOptions, skew ti
 	if subtle.ConstantTimeCompare([]byte(ath), []byte(DPoPAccessTokenHash(token))) != 1 {
 		return rejectToken(TokenRejectedDPoPProof, "the DPoP proof ath does not match the presented token")
 	}
+	// A jti is a string of 16 to 512 characters, as at LumoAuth: a short one
+	// can be guessed or can repeat, and a long one fills the replay record.
 	jti, _ := claims["jti"].(string)
-	if jti == "" {
-		return rejectToken(TokenRejectedDPoPProof, "the DPoP proof has no jti claim")
+	if length := utf8.RuneCountInString(jti); length < dpopJTIMinChars || length > dpopJTIMaxChars {
+		return rejectToken(TokenRejectedDPoPProof, fmt.Sprintf(
+			"the DPoP proof has no jti claim of %d to %d characters", dpopJTIMinChars, dpopJTIMaxChars))
 	}
 	// Checked before the replay cache, so a proof refused for its nonce
 	// does not use up its jti.
@@ -656,7 +842,7 @@ func verifyDPoPBinding(token, jkt string, opts AccessTokenVerifyOptions, skew ti
 		cache = defaultReplayCache
 	}
 	// Scope the identifier to the key: two clients may pick the same jti.
-	if cache.Seen(thumbprint+":"+jti, dpopReplayTTL) {
+	if cache.Seen(thumbprint+":"+jti, dpopReplayTTL(maxAge)) {
 		return rejectToken(TokenRejectedDPoPReplay, "the DPoP proof has already been used (jti replay)")
 	}
 	return nil
@@ -721,10 +907,15 @@ func (o AccessTokenVerifyOptions) trustedIssuer() (issuer, discoveryURL string, 
 	if customDomain != "" {
 		return customDomain, customDomainDiscoveryURL(customDomain), nil
 	}
-	if o.Issuer == "" {
-		return "", "", NewConfigError("Issuer is required to verify an access token (or CustomDomain, for an organization on its own domain)")
+	issuer = strings.TrimRight(strings.TrimSpace(o.Issuer), "/")
+	if issuer == "" && strings.TrimSpace(o.OrgID) != "" {
+		baseURL := strings.TrimRight(firstNonEmpty(strings.TrimSpace(o.BaseURL), DefaultBaseURL), "/")
+		issuer = IssuerFor(baseURL, strings.TrimSpace(o.OrgID))
 	}
-	issuer = strings.TrimRight(o.Issuer, "/")
+	if issuer == "" {
+		return "", "", NewConfigError("the organization is required to verify an access token: set OrgID " +
+			"(or LUMOAUTH_ORG_ID for RequireAccessToken), or CustomDomain for an organization on its own domain, or Issuer")
+	}
 	return issuer, issuer + openIDConfigurationPath, nil
 }
 
@@ -925,10 +1116,13 @@ func sharedAccessTokenKeyCache(issuer, discoveryURL string, httpClient *http.Cli
 
 // ── net/http middleware ───────────────────────────────────────────────
 
-type accessTokenContextKey struct{}
+type (
+	accessTokenContextKey    struct{}
+	rawAccessTokenContextKey struct{}
+)
 
 // AccessTokenFromContext returns the claims RequireAccessToken stored for
-// the request.
+// the request. They come from the verified token only.
 func AccessTokenFromContext(ctx context.Context) (*AccessTokenClaims, bool) {
 	claims, ok := ctx.Value(accessTokenContextKey{}).(*AccessTokenClaims)
 	return claims, ok
@@ -941,63 +1135,90 @@ func ContextWithAccessToken(ctx context.Context, claims *AccessTokenClaims) cont
 	return context.WithValue(ctx, accessTokenContextKey{}, claims)
 }
 
-// RequireAccessToken is net/http middleware that verifies the LumoAuth
-// access token on every request and stores its claims in the context —
-// the guard for an MCP server built on net/http:
+// RawAccessTokenFromContext returns the access token that RequireAccessToken
+// verified for the request, for a call that the API makes as the caller (a
+// token exchange, for example). The token is a credential: do not log it.
+func RawAccessTokenFromContext(ctx context.Context) (string, bool) {
+	token, ok := ctx.Value(rawAccessTokenContextKey{}).(string)
+	return token, ok && token != ""
+}
+
+// RequireAccessToken is net/http middleware that lets an API accept
+// LumoAuth access tokens. It verifies the token of every request and stores
+// its claims in the context:
 //
-//	protect := lumoauth.RequireAccessToken(lumoauth.AccessTokenVerifyOptions{
-//	    Issuer:   "https://app.lumoauth.dev/orgs/acme-corp/api/v1",
-//	    Resource: "https://mcp.example.com/mcp",
+//	protect, err := lumoauth.RequireAccessToken(lumoauth.AccessTokenVerifyOptions{
+//	    OrgID:    "acme-corp",
+//	    Resource: "https://api.acme.com", // the Resource URI of this API
 //	})
-//	mux.Handle("/mcp", protect(mcpHandler))
+//	if err != nil {
+//	    log.Fatal(err) // do not start without a valid configuration
+//	}
+//	mux.Handle("/orders", protect(ordersHandler))
 //
-//	// in mcpHandler:
+//	// in ordersHandler:
 //	claims, _ := lumoauth.AccessTokenFromContext(r.Context())
 //
-// The token is read from the Authorization header (Bearer or DPoP scheme)
-// and, for a bound token, the DPoP header is checked against the request
-// (opts.DPoP is filled from each request; DPoPRequestFromHTTP documents
-// how the URL is derived). A missing or invalid token gets 401 with a
-// WWW-Authenticate challenge (RFC 6750 and RFC 9449 §7.1) and a JSON body
-// {"error": "invalid_token", "error_description": …}. With opts.DPoPNonce, a
-// proof without the expected nonce gets error="use_dpop_nonce" and the nonce
-// in a DPoP-Nonce header instead (RFC 9449 §9). When opts.JWKS is nil the
-// middleware keeps one key cache for the issuer.
+// The audience is required. RequireAccessToken returns a *ConfigError when
+// opts.Resource and LUMOAUTH_AUDIENCE are both empty, when no organization
+// is configured, or when another option is not valid. The option wins over
+// the environment. When Issuer, OrgID and CustomDomain are all empty, the
+// organization comes from LUMOAUTH_CUSTOM_DOMAIN, or from LUMOAUTH_URL and
+// LUMOAUTH_ORG_ID.
 //
-// A token that cannot be checked (the issuer's keys cannot be read, or opts
-// are not valid) is never accepted: the answer is 503 with the fixed body
-// {"error": "temporarily_unavailable", …}, and the cause goes to the default
-// log/slog logger.
-func RequireAccessToken(opts AccessTokenVerifyOptions) func(http.Handler) http.Handler {
-	if opts.JWKS == nil && opts.KeyCache == nil {
-		// A configuration error leaves the cache unset. VerifyAccessToken
-		// then returns that error for each request.
-		if issuer, discoveryURL, err := opts.trustedIssuer(); err == nil {
-			opts.KeyCache = newAccessTokenKeyCache(issuer, discoveryURL, 0, opts.HTTPClient)
-		}
+// The token is read from the Authorization header (Bearer or DPoP scheme)
+// and verified locally by VerifyAccessToken. For a DPoP-bound token the
+// DPoP header is checked against the request: the URL is opts.PublicOrigin
+// and the path of the request, or the request's own host without
+// PublicOrigin. The answers to a refused request:
+//
+//   - no token, or a token that is not valid for this API: 401 with a
+//     WWW-Authenticate challenge (RFC 6750 and RFC 9449 §7.1) and the body
+//     {"error": "invalid_token", ...}. The answer does not say which check
+//     failed, and it never repeats the token. The reason goes to the default
+//     log/slog logger at debug level.
+//   - a valid token without a scope of opts.RequiredScopes: 403 with
+//     error="insufficient_scope" and the required scopes.
+//   - with opts.DPoPNonce, a proof without the expected nonce: 401 with
+//     error="use_dpop_nonce" and the nonce in a DPoP-Nonce header (RFC 9449
+//     §9).
+//   - a token that cannot be checked because the organization's keys cannot
+//     be read: 503 with the body {"error": "temporarily_unavailable", ...}.
+//     No token is accepted meanwhile. The cause goes to the logger.
+//
+// When opts.JWKS is nil the middleware keeps one key cache for the issuer.
+func RequireAccessToken(opts AccessTokenVerifyOptions) (func(http.Handler) http.Handler, error) {
+	opts, err := opts.forMiddleware()
+	if err != nil {
+		return nil, err
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
 			token = strings.TrimSpace(token)
 			if token == "" || (!strings.EqualFold(scheme, "Bearer") && !strings.EqualFold(scheme, DPoPTokenType)) {
-				writeTokenChallenge(w, opts, "", "")
+				writeTokenChallenge(w, opts, "")
 				return
 			}
 			perRequest := opts
 			perRequest.DPoP = DPoPRequestFromHTTP(r)
+			if opts.PublicOrigin != "" {
+				// The address comes from the configuration, never from the
+				// Host header of the request.
+				path := r.URL.EscapedPath()
+				if path == "" {
+					path = "/"
+				}
+				perRequest.DPoP.URL = opts.PublicOrigin + path
+			}
 			if opts.DPoPNonce != nil {
 				perRequest.DPoP.Nonce = opts.DPoPNonce(r)
 			}
 			claims, err := VerifyAccessToken(r.Context(), token, perRequest)
 			if err != nil {
-				if RejectionReason(err) == TokenRejectedDPoPNonce {
-					// RFC 9449 §9: ask for a proof with the nonce to use.
-					w.Header().Set(DPoPNonceHeader, perRequest.DPoP.Nonce)
-					writeTokenChallenge(w, opts, "use_dpop_nonce", err.Error())
-					return
-				}
-				if RejectionReason(err) == "" {
+				reason := RejectionReason(err)
+				switch reason {
+				case "":
 					// Not a verdict about the token. The cause names addresses
 					// and network errors: it is for the log only.
 					slog.ErrorContext(r.Context(), "lumoauth: an access token could not be checked", "error", err)
@@ -1005,47 +1226,163 @@ func RequireAccessToken(opts AccessTokenVerifyOptions) func(http.Handler) http.H
 					w.Header().Set("Cache-Control", "no-store")
 					w.WriteHeader(http.StatusServiceUnavailable)
 					_, _ = io.WriteString(w, tokenUncheckedBody)
-					return
+				case TokenRejectedDPoPNonce:
+					// RFC 9449 §9: ask for a proof with the nonce to use.
+					w.Header().Set(DPoPNonceHeader, perRequest.DPoP.Nonce)
+					writeTokenChallenge(w, opts, "use_dpop_nonce")
+				case TokenRejectedScope:
+					slog.DebugContext(r.Context(), "lumoauth: an access token was refused", "reason", reason)
+					writeTokenChallenge(w, opts, "insufficient_scope")
+				default:
+					// The reason is for the operator. The client learns the
+					// error code only.
+					slog.DebugContext(r.Context(), "lumoauth: an access token was refused", "reason", reason, "detail", err.Error())
+					writeTokenChallenge(w, opts, "invalid_token")
 				}
-				writeTokenChallenge(w, opts, "invalid_token", err.Error())
 				return
 			}
-			next.ServeHTTP(w, r.WithContext(ContextWithAccessToken(r.Context(), claims)))
+			ctx := ContextWithAccessToken(r.Context(), claims)
+			ctx = context.WithValue(ctx, rawAccessTokenContextKey{}, token)
+			next.ServeHTTP(w, r.WithContext(ctx))
 		})
+	}, nil
+}
+
+// forMiddleware resolves and validates the options of RequireAccessToken:
+// the audience and the organization from the options or the environment,
+// and every value that a request would otherwise find invalid.
+func (o AccessTokenVerifyOptions) forMiddleware() (AccessTokenVerifyOptions, error) {
+	o.Resource = firstNonEmpty(strings.TrimSpace(o.Resource), strings.TrimSpace(envValue(EnvAudience)))
+	if o.Resource == "" {
+		return o, NewConfigError(missingAudienceMessage)
 	}
+	if strings.TrimSpace(o.Issuer) == "" && strings.TrimSpace(o.CustomDomain) == "" {
+		// The organization of this application, as the client reads it.
+		customDomain, err := customDomainFrom("")
+		if err != nil {
+			return o, err
+		}
+		if customDomain != "" && strings.TrimSpace(o.OrgID) == "" {
+			o.CustomDomain = customDomain
+		} else {
+			o.OrgID = firstNonEmpty(strings.TrimSpace(o.OrgID), envValue(EnvOrgID))
+			o.BaseURL = firstNonEmpty(strings.TrimSpace(o.BaseURL), envValue(EnvBaseURL))
+		}
+	}
+	issuer, discoveryURL, err := o.trustedIssuer()
+	if err != nil {
+		return o, err
+	}
+	if _, err := o.clockSkew(); err != nil {
+		return o, err
+	}
+	if _, err := o.dpopMaxAge(); err != nil {
+		return o, err
+	}
+	o.ResourceMetadataURL = strings.TrimSpace(o.ResourceMetadataURL)
+	if o.ResourceMetadataURL != "" {
+		parsed, err := url.Parse(o.ResourceMetadataURL)
+		if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" || parsed.User != nil ||
+			parsed.Fragment != "" || strings.ContainsAny(o.ResourceMetadataURL, "\"\\") ||
+			!visibleASCIIPattern.MatchString(o.ResourceMetadataURL) {
+			return o, NewConfigError("ResourceMetadataURL must be the full http(s) address of this API's protected resource " +
+				"metadata, for example \"https://api.acme.com/.well-known/oauth-protected-resource\"")
+		}
+	}
+	for _, scope := range o.RequiredScopes {
+		if scope == "" || strings.ContainsAny(scope, " \t\r\n\"\\") {
+			return o, configErrorf("RequiredScopes holds %q, which is not one scope value", scope)
+		}
+	}
+	if strings.TrimSpace(o.PublicOrigin) != "" {
+		origin, err := publicOrigin(o.PublicOrigin)
+		if err != nil {
+			return o, err
+		}
+		o.PublicOrigin = origin
+	} else {
+		o.PublicOrigin = ""
+	}
+	if o.JWKS == nil && o.KeyCache == nil {
+		o.KeyCache = newAccessTokenKeyCache(issuer, discoveryURL, 0, o.HTTPClient)
+	}
+	return o, nil
+}
+
+// publicOrigin validates a configured public origin (scheme, host and
+// optional port) and removes its trailing slashes.
+func publicOrigin(value string) (string, error) {
+	origin := strings.TrimRight(strings.TrimSpace(value), "/")
+	parsed, err := url.Parse(origin)
+	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" ||
+		parsed.User != nil || parsed.Path != "" || strings.ContainsAny(origin, "?#") {
+		return "", NewConfigError("PublicOrigin must be an http(s) origin without a path, credentials, query or fragment, " +
+			"for example \"https://api.acme.com\"")
+	}
+	return origin, nil
 }
 
 // tokenUncheckedBody is the answer of RequireAccessToken when a token cannot
 // be checked.
 const tokenUncheckedBody = `{"error":"temporarily_unavailable","error_description":"The access token cannot be checked right now."}`
 
-// writeTokenChallenge answers 401 with the RFC 6750 / RFC 9449 challenges.
-func writeTokenChallenge(w http.ResponseWriter, opts AccessTokenVerifyOptions, errorCode, description string) {
-	realm := strings.ReplaceAll(opts.Resource, `"`, "")
+// The fixed descriptions of a refusal. They never say which check failed.
+const (
+	tokenMissingDescription = "An access token is required."
+	tokenInvalidDescription = "The access token is not valid for this API."
+	tokenScopeDescription   = "The access token does not carry a scope that this API requires."
+	tokenNonceDescription   = "Send a DPoP proof with the nonce of the DPoP-Nonce header."
+)
+
+// writeTokenChallenge answers a refused request with the RFC 6750 and
+// RFC 9449 challenges: 403 for insufficient_scope, 401 otherwise. errorCode
+// is "" for a request without a token.
+func writeTokenChallenge(w http.ResponseWriter, opts AccessTokenVerifyOptions, errorCode string) {
+	status := http.StatusUnauthorized
+	description := tokenInvalidDescription
+	scope := ""
+	switch errorCode {
+	case "":
+		description = tokenMissingDescription
+	case "insufficient_scope":
+		status = http.StatusForbidden
+		description = tokenScopeDescription
+		scope = strings.Join(opts.RequiredScopes, " ")
+	case "use_dpop_nonce":
+		description = tokenNonceDescription
+	}
+
+	realm := strings.NewReplacer(`"`, "", `\`, "", "\r", "", "\n", "").Replace(opts.Resource)
 	params := `realm="` + realm + `"`
 	if errorCode != "" {
-		params += `, error="` + errorCode + `", error_description="` + strings.ReplaceAll(description, `"`, "'") + `"`
+		params += `, error="` + errorCode + `", error_description="` + description + `"`
+	}
+	if scope != "" {
+		params += `, scope="` + scope + `"`
+	}
+	if opts.ResourceMetadataURL != "" {
+		// RFC 9728 §5.1: where a client finds this API's metadata, and
+		// through it the authorization server. forMiddleware validated the
+		// address.
+		params += `, resource_metadata="` + opts.ResourceMetadataURL + `"`
 	}
 	algs := `algs="` + strings.Join(dpopProofAlgorithms, " ") + `"`
-	if errorCode == "use_dpop_nonce" {
-		// The error belongs to the DPoP scheme (RFC 9449 §9).
-		w.Header().Add("WWW-Authenticate", "DPoP "+params+", "+algs)
-	} else if opts.RequireDPoP {
+	if errorCode == "use_dpop_nonce" || opts.RequireDPoP {
+		// use_dpop_nonce belongs to the DPoP scheme (RFC 9449 §9).
 		w.Header().Add("WWW-Authenticate", "DPoP "+params+", "+algs)
 	} else {
 		w.Header().Add("WWW-Authenticate", "Bearer "+params)
 		w.Header().Add("WWW-Authenticate", "DPoP "+algs)
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusUnauthorized)
-	body := map[string]string{"error": "invalid_token"}
-	if errorCode == "use_dpop_nonce" {
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	body := map[string]string{"error": "invalid_token", "error_description": description}
+	if errorCode != "" {
 		body["error"] = errorCode
 	}
-	if errorCode == "" {
-		body["error_description"] = "an access token is required"
-	} else {
-		body["error_description"] = description
+	if scope != "" {
+		body["scope"] = scope
 	}
 	_ = json.NewEncoder(w).Encode(body)
 }

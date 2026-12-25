@@ -1533,7 +1533,7 @@ func TestCustomDomainAccessTokenVerification(t *testing.T) {
 	}
 
 	t.Run("the middleware", func(t *testing.T) {
-		protect := RequireAccessToken(AccessTokenVerifyOptions{CustomDomain: server.URL, Resource: testResource})
+		protect := mustRequireAccessToken(t, AccessTokenVerifyOptions{CustomDomain: server.URL, Resource: testResource})
 		send := func(token string) int {
 			request := httptest.NewRequest("GET", "/mcp", nil)
 			request.Header.Set("Authorization", "Bearer "+token)

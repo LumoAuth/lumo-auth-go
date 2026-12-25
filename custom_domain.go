@@ -3,7 +3,6 @@ package lumoauth
 import (
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 )
 
@@ -85,7 +84,7 @@ func normalizeCustomDomain(value string) (string, error) {
 // returns "" when neither is set.
 func customDomainFrom(option string) (string, error) {
 	if strings.TrimSpace(option) == "" {
-		option = os.Getenv(EnvCustomDomain)
+		option = envValue(EnvCustomDomain)
 	}
 	return normalizeCustomDomain(option)
 }

@@ -74,7 +74,9 @@ rest of the REST API — admin endpoints, SCIM, audit logs — use
 
 # Agent
 
-	agent, err := lumoauth.NewAgent(lumoauth.AgentConfig{}) // reads env vars
+	// NewAgent loads the enrollment that EnrollAgent stored on this machine,
+	// or reads the agent's credential from the environment.
+	agent, err := lumoauth.NewAgent(lumoauth.AgentConfig{})
 	if err != nil {
 	    return err
 	}
@@ -93,8 +95,16 @@ Before an irreversible action, ask a human:
 	    OnBehalfOf: "ada@acme.com",
 	}, nil)
 	if err != nil {
-	    return err // denied, expired, timed out, or not delivered to a device
+	    return err // not approved, or not redeemed: the action must not run
 	}
+
+Require returns a result only for an approval of which LumoAuth counted one
+use: Require redeems that use before it returns. A denial, an expiry, a wait
+that ended, a request that reached no device, a status that this SDK does
+not know and a refused redemption are all errors, and the result is nil. Set
+ApprovalParams.Call to bind the approval to one exact call (see
+[CallDigest]). RequestAndWait returns the outcome as a value instead, and it
+does not redeem.
 
 For narrowly scoped, short-lived permissions, open a [JITContext]; for
 acting on behalf of a user, use a [DelegationChain].
@@ -102,10 +112,10 @@ acting on behalf of a user, use a [DelegationChain].
 # Web sign-in
 
 	auth, err := lumoauth.NewWebAuth(lumoauth.WebConfig{
-	    Organization:  os.Getenv("LUMO_ORG_ID"),
-	    ClientID:      os.Getenv("LUMO_CLIENT_ID"),
-	    ClientSecret:  os.Getenv("LUMO_CLIENT_SECRET"),
-	    SessionSecret: os.Getenv("SESSION_SECRET"),
+	    Organization:  os.Getenv("LUMOAUTH_ORG_ID"),
+	    ClientID:      os.Getenv("LUMOAUTH_CLIENT_ID"),
+	    ClientSecret:  os.Getenv("LUMOAUTH_CLIENT_SECRET"),
+	    SessionSecret: os.Getenv("LUMOAUTH_SECRET"),
 	})
 	if err != nil {
 	    return err
@@ -198,12 +208,25 @@ custom domain.
 
 Options fall back to the environment:
 
-	LUMOAUTH_URL           instance URL      (default https://app.lumoauth.dev)
-	LUMOAUTH_ORG_ID        organization slug
-	LUMOAUTH_CUSTOM_DOMAIN the organization's own domain (wins over LUMOAUTH_URL)
-	LUMOAUTH_API_KEY       organization API key (sent as X-API-Key)
-	AGENT_CLIENT_ID        agent OAuth client       (Agent only)
-	AGENT_CLIENT_SECRET    agent OAuth secret       (Agent only)
+	LUMOAUTH_URL                 instance URL (default https://app.lumoauth.dev)
+	LUMOAUTH_ORG_ID              organization slug
+	LUMOAUTH_CUSTOM_DOMAIN       the organization's own domain (wins over LUMOAUTH_URL)
+	LUMOAUTH_API_KEY             organization API key (sent as X-API-Key)
+	LUMOAUTH_CLIENT_ID           client ID of your application
+	LUMOAUTH_CLIENT_SECRET       client secret of that application
+	LUMOAUTH_AGENT_CLIENT_ID     the agent's client ID            (Agent only)
+	LUMOAUTH_AGENT_CLIENT_SECRET the agent's client secret        (Agent only)
+	LUMOAUTH_AGENT_PRIVATE_KEY   the agent's PEM private key      (Agent only)
+	LUMOAUTH_AGENT_KEY_ID        the kid of that key              (Agent only)
+	LUMOAUTH_AGENT_API_KEY       the key of an API-key agent      (Agent only)
+	LUMOAUTH_AGENT_PROFILE       name of the stored enrollment    (Agent only)
+	LUMOAUTH_HOME                directory of LumoAuth's files on this machine
+	LUMOAUTH_AGENT_ID            the agent's ID for AttestWorkload
+	LUMOAUTH_AUDIENCE            Resource URI of an API (RequireAccessToken)
+	LUMOAUTH_REPORT_USAGE        1 or true switches on usage tracking
+
+A value that an earlier release read under another name is still read when
+the standard name is unset or empty.
 
 Every endpoint this SDK calls is registered in [Routes]; a drift test
 checks the registry against the server's OpenAPI spec, so a renamed route

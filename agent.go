@@ -2,26 +2,27 @@ package lumoauth
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"net/http"
-	"os"
+	"net/url"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
-)
-
-// Environment variables read by NewAgent when the corresponding field is
-// left empty.
-const (
-	EnvAgentClientID     = "AGENT_CLIENT_ID"
-	EnvAgentClientSecret = "AGENT_CLIENT_SECRET"
 )
 
 // tokenRefreshBuffer is subtracted from expires_in so the agent refreshes
 // before the token actually expires.
 const tokenRefreshBuffer = 60 * time.Second
 
-// AgentConfig configures an Agent. Every field falls back to an
-// environment variable when left empty.
+// AgentConfig configures an Agent. A field that is left empty takes its
+// value from the environment, where the field's comment names a variable.
+//
+// The agent needs one credential: a client secret, a private key, an API
+// key, or a stored enrollment (see EnrollAgent). With none of the first
+// three, NewAgent loads the stored enrollment.
 type AgentConfig struct {
 	// BaseURL is the LumoAuth instance. Defaults to $LUMOAUTH_URL, then
 	// DefaultBaseURL.
@@ -34,10 +35,12 @@ type AgentConfig struct {
 	// over BaseURL, no path then carries the /orgs/{orgId} segment, and the
 	// issuer is the bare domain. See WithCustomDomain.
 	CustomDomain string
-	// ClientID is the agent's OAuth client. Defaults to $AGENT_CLIENT_ID.
+	// ClientID is the agent's OAuth client. Defaults to
+	// $LUMOAUTH_AGENT_CLIENT_ID. An enrolled agent needs none: its ID comes
+	// from the stored enrollment.
 	ClientID string
 	// ClientSecret is the agent's OAuth secret. Defaults to
-	// $AGENT_CLIENT_SECRET.
+	// $LUMOAUTH_AGENT_CLIENT_SECRET.
 	ClientSecret string
 	// Scopes are requested at authentication. Leave empty to receive the
 	// agent's registered defaults.
@@ -50,10 +53,20 @@ type AgentConfig struct {
 	HTTPClient *http.Client
 	// SkipCertValidation disables TLS verification. Local development only.
 	SkipCertValidation bool
+	// APIKey is for an agent of the "API key" identity type: its key
+	// ("agk_..."). The key is the credential of each request to LumoAuth, so
+	// the agent makes no token request and has no access token. Defaults to
+	// $LUMOAUTH_AGENT_API_KEY. Set one of ClientSecret, PrivateKey and
+	// APIKey. An API key does not work together with DPoP, and the agent
+	// cannot make a call that hands its token to another party (a token
+	// exchange, a delegation, a workload grant, a JIT call): prefer a
+	// private key or EnrollAgent for those.
+	APIKey string
 	// PrivateKey is for an agent registered with the "Private key JWT"
 	// identity type: the agent then signs a client assertion (RFC 7523) for
 	// every token request and needs no ClientSecret. Defaults to the PEM key
-	// in $AGENT_PRIVATE_KEY, with its kid from $AGENT_KEY_ID.
+	// in $LUMOAUTH_AGENT_PRIVATE_KEY, with its kid from
+	// $LUMOAUTH_AGENT_KEY_ID.
 	PrivateKey *ClientAssertionSigner
 	// Issuer is the organization's issuer identifier, the assertion's aud.
 	// Defaults to the custom domain when CustomDomain is set, and to
@@ -63,8 +76,50 @@ type AgentConfig struct {
 	// credentials grant, MCP token exchanges and delegation exchanges then
 	// send a DPoP proof, the tokens come back with token_type "DPoP", and
 	// the agent presents them with the DPoP scheme. Needed for MCP servers
-	// registered with "Require DPoP". See NewDPoPSigner.
+	// registered with "Require DPoP". See NewDPoPSigner. An enrolled agent
+	// always binds its tokens: without this field it creates a key in memory.
 	DPoP *DPoPSigner
+	// Profile names the stored enrollment to load, for a machine that runs
+	// several agents of one organization. Defaults to
+	// $LUMOAUTH_AGENT_PROFILE, then "default". See EnrollAgent.
+	Profile string
+	// Home is the directory of LumoAuth's files on this machine, which
+	// holds the stored enrollments. Defaults to $LUMOAUTH_HOME, then
+	// ".lumoauth" in the user's home directory.
+	Home string
+	// TraceparentFunc gives the W3C traceparent value of each request; see
+	// WithTraceparentFunc.
+	TraceparentFunc TraceparentFunc
+	// ReportUsage switches on usage tracking: TrackUsage then adds up the
+	// model tokens that you hand to it, and the agent reports the total to
+	// LumoAuth from time to time. It is off by default, and the agent then
+	// reports nothing about model usage by itself. $LUMOAUTH_REPORT_USAGE
+	// set to "1" or "true" also switches it on.
+	ReportUsage bool
+}
+
+// AgentEnrollment describes the stored enrollment that an agent loaded. It
+// holds public values only.
+type AgentEnrollment struct {
+	// AgentID is the agent's id ("agt_...").
+	AgentID string
+	// Profile is the name of the stored enrollment.
+	Profile string
+	// Path is the JSON file of the stored enrollment.
+	Path string
+	// KeyID is the kid of the agent's key, and KeyFingerprint is its short
+	// form as the approval page showed it.
+	KeyID          string
+	KeyFingerprint string
+	// Capabilities, CanActOnBehalfOfUsers, OwnerUserID and AgentURL are what
+	// the approver granted at the time of the enrollment. They are for
+	// display. Agent.Capabilities reads the present capabilities.
+	Capabilities          []string
+	CanActOnBehalfOfUsers bool
+	OwnerUserID           string
+	AgentURL              string
+	// EnrolledAt is when the enrollment was stored (RFC 3339).
+	EnrolledAt string
 }
 
 // Agent is the client for an AI agent acting under its own identity.
@@ -86,6 +141,9 @@ type AgentConfig struct {
 //	    TaskID: "wire-001", Reason: "Wire $4,500 to INV-7741",
 //	    Impact: lumoauth.ImpactHigh, OnBehalfOf: "ada@acme.com",
 //	}, nil)
+//	if err != nil {
+//	    return err // not approved: the action must not run
+//	}
 //
 // For the AAuth protocol — cryptographic agent identity and RFC 9421
 // message signing — use AAuthClient instead.
@@ -111,10 +169,13 @@ type Agent struct {
 	orgID        string
 	clientID     string
 	clientSecret string
+	apiKey       string
 	redirectURI  string
 	scopes       []string
 	assertion    *ClientAssertionSigner
 	issuer       string
+	enrollment   *AgentEnrollment
+	usage        *usageTracker
 
 	client *Client
 
@@ -130,14 +191,32 @@ type Agent struct {
 	info        *UserInfo
 }
 
-// NewAgent builds an Agent from config and environment. It returns a
-// *ConfigError when the client credentials cannot be resolved; no network
-// call is made until the first request.
-func NewAgent(cfg AgentConfig) (*Agent, error) {
+// NewAgent builds an Agent from config and environment. No network call is
+// made until the first request.
+//
+// The agent uses the first credential that it finds: a client secret
+// (AgentConfig.ClientSecret, LUMOAUTH_AGENT_CLIENT_SECRET), a private key
+// (AgentConfig.PrivateKey, LUMOAUTH_AGENT_PRIVATE_KEY), an API key
+// (AgentConfig.APIKey, LUMOAUTH_AGENT_API_KEY), or the enrollment that
+// EnrollAgent stored on this machine. With a stored enrollment no
+// environment value is needed:
+//
+//	agent, err := lumoauth.NewAgent(lumoauth.AgentConfig{})
+//
+// NewAgent returns a *ConfigError when it finds no credential, when it finds
+// two, or when a stored enrollment cannot be used. It never starts an
+// enrollment by itself, because a process without a terminal would wait for
+// a person who is not there.
+func NewAgent(cfg AgentConfig) (*Agent, error) { return newAgent(cfg, false) }
+
+// newAgent builds an Agent. enrolledOnly makes it load the stored
+// enrollment whatever credentials the environment holds: EnrollAgent
+// returns the agent that it enrolled.
+func newAgent(cfg AgentConfig, enrolledOnly bool) (*Agent, error) {
 	agent := &Agent{
-		baseURL:      firstNonEmpty(cfg.BaseURL, os.Getenv(EnvBaseURL), DefaultBaseURL),
-		orgID:        firstNonEmpty(cfg.OrgID, os.Getenv(EnvOrgID)),
-		clientID:     firstNonEmpty(cfg.ClientID, os.Getenv(EnvAgentClientID)),
+		baseURL:      firstNonEmpty(cfg.BaseURL, envValue(EnvBaseURL), DefaultBaseURL),
+		orgID:        firstNonEmpty(cfg.OrgID, envValue(EnvOrgID)),
+		clientID:     cfg.ClientID,
 		clientSecret: cfg.ClientSecret,
 		redirectURI:  cfg.RedirectURI,
 		scopes:       cfg.Scopes,
@@ -154,42 +233,92 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 		agent.customDomain = customDomain
 		agent.baseURL = customDomain
 	}
+	dpop := cfg.DPoP
 
-	if agent.assertion == nil && os.Getenv(EnvAgentPrivateKey) != "" {
-		signer, err := LoadClientAssertionSigner(os.Getenv(EnvAgentPrivateKey), ClientAssertionOptions{KeyID: os.Getenv(EnvAgentKeyID)})
+	if enrolledOnly {
+		agent.clientSecret, agent.assertion = "", nil
+	} else {
+		agent.apiKey = cfg.APIKey
+		agent.clientID = firstNonEmpty(agent.clientID, envValue(EnvAgentClientID))
+		if agent.assertion == nil && agent.clientSecret == "" && agent.apiKey == "" {
+			if pemKey := envValue(EnvAgentPrivateKey); pemKey != "" {
+				signer, err := LoadClientAssertionSigner(pemKey, ClientAssertionOptions{KeyID: envValue(EnvAgentKeyID)})
+				if err != nil {
+					return nil, err
+				}
+				agent.assertion = signer
+			}
+		}
+		// A private key JWT agent has no secret; a client secret left in the
+		// environment must not become a second authentication method.
+		if agent.clientSecret == "" && agent.assertion == nil && agent.apiKey == "" {
+			agent.clientSecret = envValue(EnvAgentClientSecret)
+		}
+		if agent.clientSecret == "" && agent.assertion == nil && agent.apiKey == "" {
+			agent.apiKey = envValue(EnvAgentAPIKey)
+		}
+		methods := 0
+		for _, set := range []bool{agent.clientSecret != "", agent.assertion != nil, agent.apiKey != ""} {
+			if set {
+				methods++
+			}
+		}
+		if methods > 1 {
+			return nil, NewConfigError("pass one of ClientSecret, PrivateKey and APIKey: an agent authenticates with one method")
+		}
+	}
+
+	if agent.apiKey != "" {
+		// The value is never shown: it may be a secret of another kind.
+		if !agentAPIKeyPattern.MatchString(agent.apiKey) {
+			return nil, NewConfigError("the agent API key is not valid: it starts with \"agk_\" and holds no white space " +
+				"(AgentConfig.APIKey or LUMOAUTH_AGENT_API_KEY)")
+		}
+		if dpop != nil {
+			return nil, NewConfigError("an agent API key is a bearer credential and cannot be bound to a DPoP key: " +
+				"remove DPoP, or give the agent a private key (PrivateKey or EnrollAgent)")
+		}
+		// A client ID of the environment belongs to another credential.
+		agent.clientID = cfg.ClientID
+	} else if agent.clientSecret == "" && agent.assertion == nil {
+		// No secret and no private key: the stored enrollment.
+		explicitBaseURL := cfg.BaseURL != "" || envValue(EnvBaseURL) != ""
+		loaded, err := agent.loadEnrollment(cfg, explicitBaseURL)
 		if err != nil {
 			return nil, err
 		}
-		agent.assertion = signer
-	}
-	// A private key JWT agent has no secret; an AGENT_CLIENT_SECRET left in
-	// the environment must not become a second authentication method.
-	if agent.clientSecret == "" && agent.assertion == nil {
-		agent.clientSecret = os.Getenv(EnvAgentClientSecret)
-	}
-
-	if agent.clientID == "" || (agent.clientSecret == "" && agent.assertion == nil) {
-		return nil, NewConfigError(
-			"agent credentials are required: set AGENT_CLIENT_ID and AGENT_CLIENT_SECRET " +
-				"(or AGENT_PRIVATE_KEY for a private key JWT agent), or pass ClientID with " +
-				"ClientSecret or PrivateKey in AgentConfig")
-	}
-	if agent.clientSecret != "" && agent.assertion != nil {
-		return nil, NewConfigError("pass ClientSecret or PrivateKey, not both: an agent authenticates with one method")
+		if dpop == nil {
+			// LumoAuth issues only DPoP-bound tokens to an enrolled agent.
+			// The key lives in memory for the life of the process.
+			if dpop, err = NewDPoPSigner(); err != nil {
+				return nil, err
+			}
+		}
+		agent.assertion = loaded.signer
+	} else if agent.clientID == "" {
+		return nil, NewConfigError("the agent's client ID is required with a client secret or a private key: " +
+			"set LUMOAUTH_AGENT_CLIENT_ID, or pass ClientID in AgentConfig")
 	}
 
+	tokenProvider := TokenProvider(agent.AccessToken)
+	if agent.apiKey != "" {
+		// The key is the credential of each request; see httpClient.
+		tokenProvider = nil
+	}
 	agent.client = newClient(&clientConfig{
 		baseURL:            agent.baseURL,
 		customDomain:       agent.customDomain,
 		orgID:              agent.orgID,
-		tokenProvider:      agent.AccessToken,
+		tokenProvider:      tokenProvider,
+		agentAPIKey:        agent.apiKey,
 		clientID:           agent.clientID,
 		clientSecret:       agent.clientSecret,
 		timeout:            cfg.Timeout,
 		httpClient:         cfg.HTTPClient,
 		skipCertValidation: cfg.SkipCertValidation,
 		userAgent:          userAgent(),
-		dpop:               cfg.DPoP,
+		dpop:               dpop,
+		traceparentFunc:    cfg.TraceparentFunc,
 	})
 
 	agent.Agents = agent.client.Agents
@@ -198,7 +327,118 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	agent.Approvals = agent.client.Approvals
 	agent.Mcp = agent.client.Mcp
 	agent.Permissions = agent.client.Permissions
+	agent.usage = newUsageTracker(cfg.ReportUsage || usageSwitchOn(envValue(EnvReportUsage)))
 	return agent, nil
+}
+
+// loadEnrollment finds and loads the stored enrollment of this agent, and
+// takes the agent's ID, issuer and address from it. explicitBaseURL says
+// that the base URL came from the configuration and not from the default.
+func (a *Agent) loadEnrollment(cfg AgentConfig, explicitBaseURL bool) (*loadedEnrollment, error) {
+	profile, err := resolveAgentProfile(cfg.Profile)
+	if err != nil {
+		return nil, err
+	}
+	home, err := resolveLumoAuthHome(cfg.Home)
+	if err != nil {
+		return nil, err
+	}
+
+	var jsonPath, lookedIn string
+	if a.customDomain != "" || a.orgID != "" {
+		location, err := enrollmentLocationFor(home, a.baseURL, a.orgID, a.customDomain, profile)
+		if err != nil {
+			return nil, err
+		}
+		jsonPath, lookedIn = location.jsonPath, location.jsonPath
+		if !fileExists(jsonPath) {
+			return nil, noAgentCredentialError(lookedIn)
+		}
+	} else {
+		// No organization is configured: one stored enrollment of this
+		// profile names it. A configured base URL limits the search to its
+		// deployment, so that the agent never signs in somewhere else.
+		deployment := ""
+		if explicitBaseURL {
+			if deployment, err = enrollmentDeployment(a.baseURL); err != nil {
+				return nil, err
+			}
+		}
+		pattern := "*"
+		if deployment != "" {
+			pattern = deployment
+		}
+		lookedIn = filepath.Join(home, "agents", pattern, "*", profile+".json")
+		matches := findStoredEnrollments(home, deployment, profile)
+		switch len(matches) {
+		case 0:
+			return nil, noAgentCredentialError(lookedIn)
+		case 1:
+			jsonPath = matches[0]
+		default:
+			return nil, configErrorf("%d stored enrollments have the profile %q, and no organization is configured:\n  %s\n"+
+				"Set LUMOAUTH_ORG_ID (or AgentConfig.OrgID) to the organization of the agent that this process runs",
+				len(matches), profile, strings.Join(matches, "\n  "))
+		}
+	}
+
+	loaded, err := loadStoredEnrollment(jsonPath)
+	if err != nil {
+		return nil, err
+	}
+	stored := loaded.stored
+	if a.clientID != "" && a.clientID != stored.AgentID {
+		return nil, configErrorf("the configured client ID %q is not the agent of the stored enrollment %s (%q). "+
+			"Remove LUMOAUTH_AGENT_CLIENT_ID, or choose the profile of that agent", a.clientID, jsonPath, stored.AgentID)
+	}
+	if a.customDomain == "" && a.orgID == "" {
+		// The address comes from the store.
+		switch {
+		case stored.CustomDomain != nil && *stored.CustomDomain != "":
+			customDomain, err := normalizeCustomDomain(*stored.CustomDomain)
+			if err != nil || customDomain == "" {
+				return nil, configErrorf("the stored enrollment %s names a custom domain that is not valid", jsonPath)
+			}
+			a.customDomain, a.baseURL = customDomain, customDomain
+		case stored.OrgID != nil && *stored.OrgID != "" && stored.BaseURL != "":
+			a.baseURL, a.orgID = strings.TrimRight(stored.BaseURL, "/"), *stored.OrgID
+		default:
+			return nil, configErrorf("the stored enrollment %s names no organization. Enroll the agent again", jsonPath)
+		}
+	}
+	a.clientID = stored.AgentID
+	a.issuer = stored.Issuer
+	a.enrollment = &AgentEnrollment{
+		AgentID: stored.AgentID, Profile: profile, Path: jsonPath,
+		KeyID: stored.KeyID, KeyFingerprint: fingerprintOfThumbprint(stored.KeyID),
+		Capabilities:          append([]string(nil), stored.Capabilities...),
+		CanActOnBehalfOfUsers: stored.CanActOnBehalfOfUsers,
+		OwnerUserID:           stored.OwnerUserID, AgentURL: stored.AgentURL, EnrolledAt: stored.EnrolledAt,
+	}
+	return loaded, nil
+}
+
+// noAgentCredentialError is the error of an agent without any credential. It
+// says which values were looked for and how to enroll.
+func noAgentCredentialError(lookedIn string) *ConfigError {
+	return configErrorf("no credential was found for this agent. NewAgent looked for a client secret "+
+		"(AgentConfig.ClientSecret, LUMOAUTH_AGENT_CLIENT_SECRET), a private key (AgentConfig.PrivateKey, "+
+		"LUMOAUTH_AGENT_PRIVATE_KEY), both with LUMOAUTH_AGENT_CLIENT_ID, an API key (AgentConfig.APIKey, "+
+		"LUMOAUTH_AGENT_API_KEY), and a stored enrollment (%s). "+
+		"To give this machine an agent identity without a secret, call lumoauth.EnrollAgent once: "+
+		"a person approves the agent in the portal", lookedIn)
+}
+
+// Enrollment returns the stored enrollment that the agent loaded, or nil
+// for an agent that authenticates with a client secret or a configured
+// private key.
+func (a *Agent) Enrollment() *AgentEnrollment {
+	if a.enrollment == nil {
+		return nil
+	}
+	copied := *a.enrollment
+	copied.Capabilities = append([]string(nil), a.enrollment.Capabilities...)
+	return &copied
 }
 
 // Client returns the underlying general-purpose client, for the namespaces
@@ -228,9 +468,66 @@ func (a *Agent) ClientSecret() string { return a.clientSecret }
 // RedirectURI returns the configured OAuth callback URL.
 func (a *Agent) RedirectURI() string { return a.redirectURI }
 
-// DPoP returns the signer from AgentConfig.DPoP, or nil when the agent's
-// tokens are plain bearer tokens.
+// DPoP returns the signer that binds the agent's tokens to a key: the one
+// from AgentConfig.DPoP, or the key in memory of an enrolled agent. It is nil
+// when the agent's tokens are plain bearer tokens.
 func (a *Agent) DPoP() *DPoPSigner { return a.client.DPoP() }
+
+// traceparentSource gives the clients that are built over this agent
+// (JITContext, DelegationChain) the agent's TraceparentFunc.
+func (a *Agent) traceparentSource() TraceparentFunc { return a.client.http.traceparentFunc }
+
+// agentAPIKeyPattern is the form of an agent API key: the prefix and no
+// white space or control character.
+var agentAPIKeyPattern = regexp.MustCompile(`^agk_[\x21-\x7e]+$`)
+
+// errNoAccessTokenWithAPIKey is the error of a call that needs the agent's
+// access token, for an agent that authenticates with an API key.
+func errNoAccessTokenWithAPIKey() *ConfigError {
+	return NewConfigError("this agent authenticates with an API key and has no access token: the key goes only to " +
+		"LumoAuth, as the credential of each request. A token exchange, a delegation, a workload grant and a JIT " +
+		"call need an agent with a client secret, a private key or an enrollment")
+}
+
+// String describes the agent without its credential. GoString and LogValue
+// do the same, so that a log line or a debug print never holds a secret.
+func (a *Agent) String() string {
+	method := "client_secret"
+	switch {
+	case a.apiKey != "":
+		method = "api_key"
+	case a.enrollment != nil:
+		method = "enrollment"
+	case a.assertion != nil:
+		method = "private_key_jwt"
+	}
+	return fmt.Sprintf("lumoauth.Agent{BaseURL:%q OrgID:%q ClientID:%q Credential:%s}", a.baseURL, a.orgID, a.clientID, method)
+}
+
+// GoString is String.
+func (a *Agent) GoString() string { return a.String() }
+
+// LogValue is String, for log/slog.
+func (a *Agent) LogValue() slog.Value { return slog.StringValue(a.String()) }
+
+// String shows the configuration without ClientSecret and APIKey. GoString
+// and LogValue do the same.
+func (c AgentConfig) String() string {
+	redact := func(value string) string {
+		if value == "" {
+			return ""
+		}
+		return "[redacted]"
+	}
+	return fmt.Sprintf("lumoauth.AgentConfig{BaseURL:%q OrgID:%q CustomDomain:%q ClientID:%q ClientSecret:%q APIKey:%q Profile:%q}",
+		c.BaseURL, c.OrgID, c.CustomDomain, c.ClientID, redact(c.ClientSecret), redact(c.APIKey), c.Profile)
+}
+
+// GoString is String.
+func (c AgentConfig) GoString() string { return c.String() }
+
+// LogValue is String, for log/slog.
+func (c AgentConfig) LogValue() slog.Value { return slog.StringValue(c.String()) }
 
 // ── Authentication ────────────────────────────────────────────────────
 
@@ -239,6 +536,9 @@ func (a *Agent) DPoP() *DPoPSigner { return a.client.DPoP() }
 // Every API call does this on demand, so call it directly only to fail
 // fast at startup or to request non-default scopes.
 func (a *Agent) Authenticate(ctx context.Context, scopes ...string) (string, error) {
+	if a.apiKey != "" {
+		return "", errNoAccessTokenWithAPIKey()
+	}
 	requested := scopes
 	if len(requested) == 0 {
 		requested = a.scopes
@@ -247,11 +547,23 @@ func (a *Agent) Authenticate(ctx context.Context, scopes ...string) (string, err
 	var token *TokenResponse
 	var err error
 	if a.assertion != nil {
-		assertion, aerr := a.ClientAssertion()
-		if aerr != nil {
-			return "", aerr
-		}
-		token, err = a.client.Auth.ClientCredentialsWithAssertion(ctx, a.clientID, assertion, requested...)
+		// An assertion works once. The form is built for each attempt, so
+		// that the retry after a DPoP nonce answer sends a new one.
+		token, err = a.client.Auth.tokenRequestBuilt(ctx, func() (url.Values, map[string]string, error) {
+			assertion, err := a.ClientAssertion()
+			if err != nil {
+				return nil, nil, err
+			}
+			form := url.Values{}
+			form.Set("grant_type", "client_credentials")
+			form.Set("client_id", a.clientID)
+			form.Set("client_assertion_type", ClientAssertionType)
+			form.Set("client_assertion", assertion)
+			if len(requested) > 0 {
+				form.Set("scope", joinScopes(requested))
+			}
+			return form, nil, nil
+		})
 	} else {
 		token, err = a.client.Auth.ClientCredentials(ctx, a.clientID, a.clientSecret, requested...)
 	}
@@ -274,12 +586,13 @@ func (a *Agent) Authenticate(ctx context.Context, scopes ...string) (string, err
 }
 
 // ClientAssertion signs a new private_key_jwt client assertion for this agent
-// (single-use), addressed to AgentConfig.Issuer, else to the custom domain,
-// else to IssuerFor(BaseURL, OrgID). It is a *ConfigError when the agent has
-// no PrivateKey.
+// (single-use), addressed to AgentConfig.Issuer, else to the issuer of the
+// stored enrollment, else to the custom domain, else to
+// IssuerFor(BaseURL, OrgID). It is a *ConfigError when the agent has no
+// private key.
 func (a *Agent) ClientAssertion() (string, error) {
 	if a.assertion == nil {
-		return "", NewConfigError("this agent signs no client assertions: set AgentConfig.PrivateKey")
+		return "", NewConfigError("this agent signs no client assertions: set AgentConfig.PrivateKey, or enroll the agent with EnrollAgent")
 	}
 	audience := a.issuer
 	if audience == "" {
@@ -304,6 +617,11 @@ func (a *Agent) ClientAssertion() (string, error) {
 // Concurrent callers collapse onto a single token request: the first one
 // through refreshes while the rest wait, then all read the fresh token.
 func (a *Agent) AccessToken(ctx context.Context) (string, error) {
+	if a.apiKey != "" {
+		// The key is never handed out as a token: a caller would send it as
+		// a subject token or to another server.
+		return "", errNoAccessTokenWithAPIKey()
+	}
 	if token, ok := a.cachedToken(); ok {
 		return token, nil
 	}

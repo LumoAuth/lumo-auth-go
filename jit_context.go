@@ -68,6 +68,7 @@ type JITContext struct {
 
 	taskID        string
 	caepSessionID string
+	parentTaskID  string
 }
 
 // JITContextOption configures a JITContext.
@@ -89,17 +90,28 @@ func NewJITContext(source TokenSource, opts ...JITContextOption) (*JITContext, e
 		opt(jit)
 	}
 
+	if agent, ok := source.(*Agent); ok && agent.apiKey != "" && jit.delegatedToken == "" {
+		// An API-key agent has no access token. LumoAuth accepts the key on
+		// the JIT routes, so the context sends its requests through the
+		// agent's own client, which adds the key for LumoAuth's origin only.
+		// The context never reads the key.
+		jit.client = agent.client
+		jit.resource = agent.client.Jit
+		return jit, nil
+	}
+
 	customDomain, err := customDomainOf(source)
 	if err != nil {
 		return nil, err
 	}
 	jit.client = newClient(&clientConfig{
-		baseURL:       source.BaseURL(),
-		customDomain:  customDomain,
-		orgID:         source.OrgID(),
-		tokenProvider: jit.bearer,
-		dpop:          dpopOf(source),
-		userAgent:     userAgent(),
+		baseURL:         source.BaseURL(),
+		customDomain:    customDomain,
+		orgID:           source.OrgID(),
+		tokenProvider:   jit.bearer,
+		dpop:            dpopOf(source),
+		userAgent:       userAgent(),
+		traceparentFunc: traceparentFuncOf(source),
 	})
 	jit.resource = jit.client.Jit
 	return jit, nil
@@ -111,6 +123,19 @@ func (j *JITContext) TaskID() string { return j.taskID }
 // CaepSessionID returns the CAEP session ID for the current task, when the
 // server issued one.
 func (j *JITContext) CaepSessionID() string { return j.caepSessionID }
+
+// ParentTaskID returns the task that the current task is a step of, as
+// LumoAuth answered it, or "" when the current task has no parent.
+func (j *JITContext) ParentTaskID() string { return j.parentTaskID }
+
+// traceparentFuncOf is the TraceparentFunc of a token source that has one
+// (an *Agent with AgentConfig.TraceparentFunc), or nil.
+func traceparentFuncOf(source any) TraceparentFunc {
+	if traced, ok := source.(interface{ traceparentSource() TraceparentFunc }); ok {
+		return traced.traceparentSource()
+	}
+	return nil
+}
 
 // dpopOf is the DPoP signer of a token source, or nil.
 func dpopOf(source any) *DPoPSigner {
@@ -165,7 +190,13 @@ func (j *JITContext) DelegateOnBehalfOf(ctx context.Context, userToken string) e
 // ── Task lifecycle ────────────────────────────────────────────────────
 
 // CreateTask opens an ephemeral task and makes it the context's current
-// task.
+// task. Set CreateTaskParams.ParentTaskID to make it one step of a task that
+// is open, for example the task of the orchestrator that started this agent:
+//
+//	step, err := jit.CreateTask(ctx, lumoauth.CreateTaskParams{
+//	    Name:         "Fetch the Q4 report",
+//	    ParentTaskID: parent.TaskID,
+//	})
 func (j *JITContext) CreateTask(ctx context.Context, params CreateTaskParams) (*JitTask, error) {
 	task, err := j.resource.CreateTask(ctx, params)
 	if err != nil {
@@ -173,6 +204,7 @@ func (j *JITContext) CreateTask(ctx context.Context, params CreateTaskParams) (*
 	}
 	j.taskID = task.TaskID
 	j.caepSessionID = task.CaepSessionID
+	j.parentTaskID = task.ParentTaskID
 	return task, nil
 }
 
@@ -186,6 +218,7 @@ func (j *JITContext) CompleteTask(ctx context.Context) error {
 	}
 	j.taskID = ""
 	j.caepSessionID = ""
+	j.parentTaskID = ""
 	return j.resource.CompleteTask(ctx, taskID)
 }
 
@@ -233,10 +266,15 @@ type RequestPermissionOptions struct {
 // resolves or the deadline passes, and returns the last state seen — a
 // still-pending result means the wait timed out, not a denial. Set NoWait
 // to poll yourself with Status.
+//
+// Check the result with Approved: only the exact status "approved" is a
+// grant. When the call returns an error, the result is nil.
 func (j *JITContext) RequestPermission(ctx context.Context, authorizationDetails map[string]any, opts *RequestPermissionOptions) (*JitRequest, error) {
 	if opts == nil {
 		opts = &RequestPermissionOptions{}
 	}
+	// One trace for the request and every status poll.
+	ctx = j.client.http.traceContext(ctx)
 	taskID := opts.TaskID
 	if taskID == "" {
 		taskID = j.taskID
@@ -280,14 +318,14 @@ func (j *JITContext) waitForApproval(ctx context.Context, initial *JitRequest, o
 	for time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
-			return initial, newNetworkError(
+			return nil, newNetworkError(
 				"JIT approval polling cancelled: "+ctx.Err().Error(), ctx.Err())
 		case <-ticker.C:
 		}
 
 		result, err := j.resource.Status(ctx, initial.RequestID)
 		if err != nil {
-			return initial, err
+			return nil, err
 		}
 		if !result.Pending() {
 			return result, nil
@@ -308,6 +346,14 @@ func (j *JITContext) Token(ctx context.Context, requestID string) (string, error
 		return "", err
 	}
 	return token.AccessToken, nil
+}
+
+// Redeem asks LumoAuth to count one use of a grant, right before the action
+// runs; see JitResource.Redeem. With params.Token the JIT token is the
+// credential of the request. Without it the request carries the agent's
+// credential (or the delegated token) and params.GrantID is required.
+func (j *JITContext) Redeem(ctx context.Context, params RedeemGrantParams) (*JitRedemption, error) {
+	return j.resource.Redeem(ctx, params)
 }
 
 // PendingRequests lists the requests awaiting human approval.
@@ -339,6 +385,9 @@ func (j *JITContext) Call(ctx context.Context, jitToken, method, url string, bod
 //
 // The caller owns the returned response and must close its body.
 func (j *JITContext) CallWithEscalation(ctx context.Context, method, url string, body any, opts *RequestPermissionOptions) (*http.Response, error) {
+	// One trace for the call, the permission request, its polls, the token
+	// request and the second call.
+	ctx = j.client.http.traceContext(ctx)
 	token, err := j.bearer(ctx)
 	if err != nil {
 		return nil, err

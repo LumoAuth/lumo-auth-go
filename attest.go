@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 )
@@ -129,6 +128,8 @@ func (r *AgentsResource) Attest(ctx context.Context, params AttestParams) (*Atte
 	if err != nil {
 		return nil, err
 	}
+	// One trace for the request and its retry.
+	ctx = r.http.traceContext(ctx)
 	for attempt := 0; ; attempt++ {
 		proof, err := r.http.dpop.Proof(http.MethodPost, attestURL)
 		if err != nil {
@@ -166,6 +167,7 @@ type AttestWorkloadOptions struct {
 	// $LUMOAUTH_CUSTOM_DOMAIN. It wins over BaseURL.
 	CustomDomain string
 	// AgentID, AttestationToken and Scopes are those of AttestParams.
+	// AgentID defaults to $LUMOAUTH_AGENT_ID.
 	AgentID          string
 	AttestationToken string
 	Scopes           []string
@@ -182,11 +184,11 @@ type AttestWorkloadOptions struct {
 // AttestWorkload performs a workload attestation without a LumoAuth client:
 // the workload has no credential of its own, only its platform's OIDC token.
 // It reads the address from the options, then from $LUMOAUTH_URL,
-// $LUMOAUTH_ORG_ID and $LUMOAUTH_CUSTOM_DOMAIN, and never sends an API key.
+// $LUMOAUTH_ORG_ID and $LUMOAUTH_CUSTOM_DOMAIN, and the agent from AgentID,
+// then from $LUMOAUTH_AGENT_ID. It never sends an API key.
 //
 //	token, _ := os.ReadFile("/var/run/secrets/tokens/lumoauth")
 //	result, err := lumoauth.AttestWorkload(ctx, lumoauth.AttestWorkloadOptions{
-//	    AgentID:          os.Getenv("LUMOAUTH_AGENT_ID"),
 //	    AttestationToken: strings.TrimSpace(string(token)),
 //	})
 func AttestWorkload(ctx context.Context, opts AttestWorkloadOptions) (*AttestResult, error) {
@@ -195,9 +197,9 @@ func AttestWorkload(ctx context.Context, opts AttestWorkloadOptions) (*AttestRes
 		return nil, err
 	}
 	cfg := &clientConfig{
-		baseURL:            strings.TrimRight(firstNonEmpty(opts.BaseURL, os.Getenv(EnvBaseURL), DefaultBaseURL), "/"),
+		baseURL:            strings.TrimRight(firstNonEmpty(opts.BaseURL, envValue(EnvBaseURL), DefaultBaseURL), "/"),
 		customDomain:       customDomain,
-		orgID:              firstNonEmpty(opts.OrgID, os.Getenv(EnvOrgID)),
+		orgID:              firstNonEmpty(opts.OrgID, envValue(EnvOrgID)),
 		timeout:            opts.Timeout,
 		httpClient:         opts.HTTPClient,
 		skipCertValidation: opts.SkipCertValidation,
@@ -211,7 +213,7 @@ func AttestWorkload(ctx context.Context, opts AttestWorkloadOptions) (*AttestRes
 		return nil, NewConfigError("AttestWorkload needs the organization: set OrgID (or LUMOAUTH_ORG_ID), or CustomDomain")
 	}
 	return newClient(cfg).Agents.Attest(ctx, AttestParams{
-		AgentID:          opts.AgentID,
+		AgentID:          firstNonEmpty(opts.AgentID, envValue(EnvAgentID)),
 		AttestationToken: opts.AttestationToken,
 		Scopes:           opts.Scopes,
 	})

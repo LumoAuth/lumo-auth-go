@@ -129,8 +129,9 @@ func ExampleAgent_RequireCapability() {
 	// ... run the search
 }
 
-// Human approval before an irreversible action. Require returns an error
-// for anything except approval, so the happy path reads as a guard.
+// Human approval before an irreversible action. Require returns a result
+// only for an approval of which LumoAuth counted one use. Every other outcome
+// is an error and a nil result, so the happy path reads as a guard.
 func ExampleApprovalsResource_Require() {
 	agent, err := lumoauth.NewAgent(lumoauth.AgentConfig{})
 	if err != nil {
@@ -161,8 +162,49 @@ func ExampleApprovalsResource_Require() {
 		log.Fatal(err)
 	}
 
-	// approval.Token authorises the side-effecting call.
-	fmt.Println("approved by user", approval.ApprovedBy.UserID)
+	// Approved, and one use is counted: run the action now.
+	fmt.Println("approved by user", approval.ApprovedBy.UserID, "use", approval.Redemption.Use)
+}
+
+// An approval for one exact call. The SDK sends the digest of the call with
+// the request and with the redemption, so the approval cannot be used for
+// another call or a second time.
+func ExampleApprovalsResource_Require_call() {
+	agent, err := lumoauth.NewAgent(lumoauth.AgentConfig{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	arguments := map[string]any{"to": "cfo@acme.com", "subject": "Q4 summary"}
+
+	_, err = agent.Approvals.Require(context.Background(), lumoauth.ApprovalParams{
+		TaskID: "email-q4-summary",
+		Reason: "Email the Q4 summary to the CFO",
+		Call:   &lumoauth.ActionCall{Name: "send_email", Arguments: arguments},
+	}, &lumoauth.WaitOptions{
+		OnCreated: func(created lumoauth.ApprovalResult) {
+			fmt.Println("Approve here:", created.ApprovalURL)
+		},
+	})
+	var limit *lumoauth.LimitError
+	switch {
+	case errors.As(err, &limit):
+		fmt.Println("the use is over a limit:", limit.Message)
+		return
+	case err != nil:
+		fmt.Println("not approved or not redeemed:", err)
+		return
+	}
+	// Send the email with exactly these arguments.
+}
+
+// The digest of one exact call, as LumoAuth computes it.
+func ExampleCallDigest() {
+	digest, err := lumoauth.CallDigest("create_refund", map[string]any{"order_id": "order_8841"})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(len(digest))
+	// Output: 64
 }
 
 // A JIT task scopes permissions to one unit of work, and revokes every
@@ -220,8 +262,8 @@ func ExampleNewDelegationChainForApplication() {
 	}
 
 	chain, err := lumoauth.NewDelegationChainForApplication(agent, lumoauth.DelegationApplication{
-		ClientID:      os.Getenv("APP_CLIENT_ID"),
-		ClientSecret:  os.Getenv("APP_CLIENT_SECRET"), // empty for a public application
+		ClientID:      os.Getenv("LUMOAUTH_CLIENT_ID"),
+		ClientSecret:  os.Getenv("LUMOAUTH_CLIENT_SECRET"), // empty for a public application
 		RedirectURI:   "https://app.example.com/agent/callback",
 		OfflineAccess: true, // a refresh token, to renew the person's token and to revoke
 	})
@@ -259,10 +301,10 @@ func ExampleNewDelegationChainForApplication() {
 // Browser sign-in over the Authorization Code + PKCE flow.
 func ExampleNewWebAuth() {
 	auth, err := lumoauth.NewWebAuth(lumoauth.WebConfig{
-		Organization:  os.Getenv("LUMO_ORG_ID"),
-		ClientID:      os.Getenv("LUMO_CLIENT_ID"),
-		ClientSecret:  os.Getenv("LUMO_CLIENT_SECRET"),
-		SessionSecret: os.Getenv("SESSION_SECRET"),
+		Organization:  os.Getenv("LUMOAUTH_ORG_ID"),
+		ClientID:      os.Getenv("LUMOAUTH_CLIENT_ID"),
+		ClientSecret:  os.Getenv("LUMOAUTH_CLIENT_SECRET"),
+		SessionSecret: os.Getenv("LUMOAUTH_SECRET"),
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -347,7 +389,7 @@ func ExamplePoppyResource_VerifyHTTPRequest() {
 func ExampleNewAAuthClient() {
 	client, err := lumoauth.NewAAuthClient(lumoauth.AAuthConfig{
 		AgentIdentifier: "https://my-agent.example.com",
-		PrivateKeyPEM:   os.Getenv("AGENT_PRIVATE_KEY"),
+		PrivateKeyPEM:   os.Getenv("LUMOAUTH_AGENT_PRIVATE_KEY"),
 		OrgID:           "acme-corp",
 	})
 	if err != nil {

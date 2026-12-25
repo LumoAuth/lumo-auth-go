@@ -57,7 +57,7 @@ func (r *ZanzibarResource) CheckDetailed(ctx context.Context, object, relation, 
 // relation", Expand answers "who has it at all".
 //
 // Expansion always reveals other subjects, so the server requires the oracle
-// privilege (the authz.check permission or the authz:check scope). There is
+// privilege (the authz:check scope). There is
 // no self-service variant — a token that can only check itself gets a 403.
 //
 //	tree, err := client.Zanzibar.Expand(ctx, "document:readme", "viewer")

@@ -307,6 +307,8 @@ func (r *AuthResource) postOAuthForm(ctx context.Context, route string, build oa
 // proof is over that URL. base carries the transport switches of the call
 // (NoCredentialHeaders, NoRedirect); its form and headers are not used.
 func (r *AuthResource) postOAuthFormTo(ctx context.Context, endpoint string, build oauthFormBuilder, withDPoP bool, base request, out any) error {
+	// One trace for the request and its retry after a DPoP nonce answer.
+	ctx = r.http.traceContext(ctx)
 	for attempt := 0; ; attempt++ {
 		form, headers, err := build()
 		if err != nil {

@@ -3,7 +3,6 @@ package lumoauth
 import (
 	"context"
 	"log/slog"
-	"regexp"
 	"time"
 )
 
@@ -61,7 +60,9 @@ type ConnectionTokenParams struct {
 	// Leave it empty for a machine connection.
 	UserID string
 	// Traceparent is a W3C trace context header value, sent as the
-	// traceparent header, so that the audit entry carries your trace ID.
+	// traceparent header, so that the audit entry carries your trace ID. A
+	// value that is not valid is ignored, and the SDK then takes the trace
+	// from its other sources (see ContextWithTraceparent).
 	Traceparent string
 }
 
@@ -143,17 +144,11 @@ func (r *AgentsResource) GetConnectionToken(ctx context.Context, connectionID st
 	if connectionID == "" {
 		return nil, NewValidationError("a connection ID is required")
 	}
-	if err := validateTraceparent(params.Traceparent); err != nil {
-		return nil, err
-	}
 	body := map[string]any{}
 	if params.UserID != "" {
 		body["user_id"] = params.UserID
 	}
-	req := &request{JSON: body}
-	if params.Traceparent != "" {
-		req.Headers = map[string]string{"traceparent": params.Traceparent}
-	}
+	req := &request{JSON: body, Traceparent: params.Traceparent}
 	var answer struct {
 		AccessToken string   `json:"access_token"`
 		TokenType   string   `json:"token_type"`
@@ -197,19 +192,11 @@ func (a *Agent) GetConnectionToken(ctx context.Context, connectionID string, par
 type AskOptions struct {
 	// Traceparent is a W3C trace context header value
 	// ("00-<32 hex>-<16 hex>-<2 hex>"), sent as the traceparent header, so
-	// that the audit entries of the decision carry your trace ID.
+	// that the audit entries of the decision carry your trace ID. It wins
+	// over every other source of the header. A value that is not valid is
+	// ignored and never sent: the SDK then takes the trace from its other
+	// sources (see ContextWithTraceparent). Check a value with TraceIDOf.
 	Traceparent string
-}
-
-// traceparentPattern is the W3C Trace Context form: version, trace ID,
-// parent ID and flags in lower-case hex; a later version may add fields.
-var traceparentPattern = regexp.MustCompile(`^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}(-[0-9a-zA-Z_.-]*)?$`)
-
-func validateTraceparent(value string) error {
-	if value != "" && !traceparentPattern.MatchString(value) {
-		return NewValidationError("Traceparent must be a W3C trace context value: 00-<32 hex>-<16 hex>-<2 hex>")
-	}
-	return nil
 }
 
 // AskWithOptions is Ask with per-call options, such as the traceparent of
@@ -221,17 +208,11 @@ func (r *AgentsResource) AskWithOptions(ctx context.Context, action string, acti
 	if action == "" {
 		return nil, NewValidationError("an action is required")
 	}
-	if err := validateTraceparent(opts.Traceparent); err != nil {
-		return nil, err
-	}
 	body := map[string]any{"action": action}
 	if context := copyStringMap(actionContext); context != nil {
 		body["context"] = context
 	}
-	req := &request{JSON: body}
-	if opts.Traceparent != "" {
-		req.Headers = map[string]string{"traceparent": opts.Traceparent}
-	}
+	req := &request{JSON: body, Traceparent: opts.Traceparent}
 	var result AgentAskResult
 	if err := r.http.call(ctx, RouteAgentsAsk, nil, req, &result); err != nil {
 		return nil, err

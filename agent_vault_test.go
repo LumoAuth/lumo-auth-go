@@ -87,7 +87,9 @@ func TestAgentTokenVault(t *testing.T) {
 		if err != nil || !token.ExpiresAt.IsZero() {
 			t.Fatalf("token %+v err %v", token, err)
 		}
-		if len((*calls)[0].body) != 0 || (*calls)[0].headers.Get("traceparent") != "" {
+		// Without an argument the SDK starts a trace (flags 00).
+		sent := (*calls)[0].headers.Get("traceparent")
+		if _, valid := TraceIDOf(sent); len((*calls)[0].body) != 0 || !valid || !strings.HasSuffix(sent, "-00") {
 			t.Errorf("request = %v %v", (*calls)[0].body, (*calls)[0].headers)
 		}
 	})
@@ -128,11 +130,17 @@ func TestAgentTokenVault(t *testing.T) {
 		if _, err := client.Agents.GetConnectionToken(ctx, "", ConnectionTokenParams{}); !errors.Is(err, ErrValidation) {
 			t.Errorf("no connection: %v", err)
 		}
-		if _, err := client.Agents.GetConnectionToken(ctx, "conn_1", ConnectionTokenParams{Traceparent: "00-xyz\r\nX: y"}); !errors.Is(err, ErrValidation) {
-			t.Errorf("a bad traceparent: %v", err)
-		}
 		if len(*calls) != 0 {
 			t.Error("nothing may be sent")
+		}
+		// A traceparent that is not valid is ignored and never sent.
+		if _, err := client.Agents.GetConnectionToken(ctx, "conn_1", ConnectionTokenParams{Traceparent: "00-xyz\r\nX: y"}); err != nil {
+			t.Errorf("a bad traceparent: %v", err)
+		}
+		if sent := (*calls)[0].headers.Get("traceparent"); strings.Contains(sent, "xyz") || (*calls)[0].headers.Get("X") != "" {
+			t.Errorf("the bad traceparent was sent: %q", sent)
+		} else if _, valid := TraceIDOf(sent); !valid {
+			t.Errorf("no valid traceparent was sent in its place: %q", sent)
 		}
 		client, _ = serve(t, 200, map[string]any{"token_type": "Bearer"})
 		if _, err := client.Agents.GetConnectionToken(ctx, "conn_1", ConnectionTokenParams{}); !errors.Is(err, ErrValidation) {
@@ -167,19 +175,29 @@ func TestAskWithATraceparent(t *testing.T) {
 	if allowed, err := client.Agents.IsAllowedWithOptions(ctx, "invoices:refund", nil, AskOptions{Traceparent: tp}); err != nil || !allowed {
 		t.Errorf("IsAllowedWithOptions: %v %v", allowed, err)
 	}
-	// Ask sends no traceparent.
+	// Ask without an argument sends the trace that the SDK starts.
 	if _, err := client.Agents.Ask(ctx, "invoices:refund", nil); err != nil {
 		t.Fatal(err)
 	}
-	if headers[2].Get("traceparent") != "" {
-		t.Error("Ask must not send a traceparent")
+	started := headers[2].Get("traceparent")
+	if id, valid := TraceIDOf(started); !valid || id == "4bf92f3577b34da6a3ce929d0e0e4736" {
+		t.Errorf("Ask sent %q, want a new trace", started)
 	}
-	for _, bad := range []string{"not-a-trace", "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01", tp + "\r\nX-Evil: 1"} {
-		if _, err := client.Agents.AskWithOptions(ctx, "invoices:refund", nil, AskOptions{Traceparent: bad}); !errors.Is(err, ErrValidation) {
+	// A value that is not valid is ignored: the call is made, and the value
+	// is never sent. An upper-case value is sent in lower case.
+	for _, bad := range []string{"not-a-trace", tp + "\r\nX-Evil: 1"} {
+		if _, err := client.Agents.AskWithOptions(ctx, "invoices:refund", nil, AskOptions{Traceparent: bad}); err != nil {
 			t.Errorf("%q: err = %v", bad, err)
 		}
+		last := headers[len(headers)-1]
+		if id, valid := TraceIDOf(last.Get("traceparent")); !valid || id == "4bf92f3577b34da6a3ce929d0e0e4736" || last.Get("X-Evil") != "" {
+			t.Errorf("%q: sent %q", bad, last.Get("traceparent"))
+		}
 	}
-	if len(headers) != 3 {
-		t.Errorf("%d requests; refused arguments must send nothing", len(headers))
+	if _, err := client.Agents.AskWithOptions(ctx, "invoices:refund", nil, AskOptions{Traceparent: strings.ToUpper(tp)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := headers[len(headers)-1].Get("traceparent"); got != tp {
+		t.Errorf("upper case: sent %q, want %q", got, tp)
 	}
 }

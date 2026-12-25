@@ -14,8 +14,10 @@ import (
 //	│   ├── 403  PERMISSION_DENIED    (and unauthorized_client, access_denied)
 //	│   ├── 404  NOT_FOUND
 //	│   └── 429  RATE_LIMITED
-//	│       └── BudgetError        (body code budget_exceeded: agent budget spent)
-//	├── ValidationError            (bad input / unexpected response shape)
+//	│       ├── BudgetError        (body code budget_exceeded: agent budget spent)
+//	│       ├── LimitError         (body code limit_exceeded: the use is over a limit)
+//	│       └── PendingApprovalsError (body code too_many_pending_approvals)
+//	├── ValidationError           (bad input / unexpected response shape)
 //	├── ConfigError                (missing or invalid configuration)
 //	├── NetworkError               (transport failure: DNS, timeout, TLS, …)
 //	├── ApprovalError              (denied / timed out / not delivered)
@@ -24,7 +26,10 @@ import (
 // A server answer whose body code is budget_exceeded (429, a spent agent
 // budget) is an *APIError that matches ErrRateLimited, as every 429 does,
 // and also ErrBudgetExceeded: it wraps a *BudgetError, which errors.As
-// finds. Code that caught the rate limit keeps working. The OAuth codes
+// finds. Code that caught the rate limit keeps working. The body codes
+// limit_exceeded and too_many_pending_approvals follow the same pattern
+// with *LimitError (ErrLimitExceeded) and *PendingApprovalsError
+// (ErrTooManyPendingApprovals). The OAuth codes
 // invalid_client (ErrAuthentication), unauthorized_client and
 // access_denied (ErrPermissionDenied) match their sentinel at any status,
 // except in PollDeviceToken and PollBackchannelToken, where access_denied
@@ -54,12 +59,16 @@ const (
 	// never reached a push device; see ApprovalError.Reason.
 	CodeApprovalNotDelivered = "APPROVAL_NOT_DELIVERED"
 	CodeBudgetExceeded       = "BUDGET_EXCEEDED"
+	// CodeLimitExceeded is the code of a *LimitError.
+	CodeLimitExceeded = "LIMIT_EXCEEDED"
+	// CodeTooManyPendingApprovals is the code of a *PendingApprovalsError.
+	CodeTooManyPendingApprovals = "TOO_MANY_PENDING_APPROVALS"
 )
 
 // Sentinel errors for errors.Is. Every error returned by this SDK matches
 // ErrLumoAuth; each also matches exactly one of the specific sentinels,
-// except the server's budget refusal, which matches ErrRateLimited and
-// ErrBudgetExceeded (see above).
+// except the server's budget, limit and pending-approvals refusals, which
+// match ErrRateLimited and their own sentinel (see above).
 var (
 	// ErrLumoAuth matches every error produced by this SDK.
 	ErrLumoAuth = errors.New("lumoauth error")
@@ -90,6 +99,12 @@ var (
 	ErrApprovalNotDelivered = errors.New("lumoauth: approval not delivered")
 	// ErrBudgetExceeded matches an exhausted agent budget.
 	ErrBudgetExceeded = errors.New("lumoauth: budget exceeded")
+	// ErrLimitExceeded matches an answer with the body code limit_exceeded:
+	// the use is over a limit that the organization set.
+	ErrLimitExceeded = errors.New("lumoauth: limit exceeded")
+	// ErrTooManyPendingApprovals matches an answer with the body code
+	// too_many_pending_approvals: too many approval requests are still pending.
+	ErrTooManyPendingApprovals = errors.New("lumoauth: too many pending approvals")
 )
 
 // BaseError carries the fields every LumoAuth error has. The concrete error
@@ -134,7 +149,8 @@ type APIError struct {
 	// Body is the decoded response body: map[string]any for JSON objects,
 	// a string for anything else, nil for an empty body.
 	Body any
-	// RetryAfter carries the Retry-After hint on 429 responses (0 if absent).
+	// RetryAfter carries the Retry-After hint of a 429 or 5xx response (0 if
+	// absent).
 	RetryAfter time.Duration
 	// RequiredScopes lists the scopes a 403 scope refusal names in
 	// details.required_scopes; nil when the body has none. The server sends
@@ -284,7 +300,8 @@ const (
 type ApprovalError struct {
 	*BaseError
 	// Approval is the last observed approval payload, for audit. It is nil
-	// when the request was not delivered.
+	// when the request was not delivered. Require returns no result with the
+	// error, so this is where the last status is.
 	Approval *ApprovalResult
 	// Reason is set when Code is CodeApprovalNotDelivered:
 	// ApprovalReasonEmailFallbackSent or ApprovalReasonNoEnrolledDevice.
@@ -301,10 +318,28 @@ func newApprovalDenied(result *ApprovalResult) *ApprovalError {
 }
 
 func newApprovalTimeout(result *ApprovalResult) *ApprovalError {
+	message := "approval timed out before the user responded"
+	if result != nil && result.Status == ApprovalExpired {
+		message = "the approval request expired before the user responded"
+	}
 	return &ApprovalError{
-		BaseError: newError(ErrApprovalTimeout, CodeApprovalTimeout,
-			"approval timed out before the user responded"),
-		Approval: result,
+		BaseError: newError(ErrApprovalTimeout, CodeApprovalTimeout, message),
+		Approval:  result,
+	}
+}
+
+// newApprovalNotApproved is the error of Require for a status that is
+// neither approved, denied, expired nor pending: a status that this SDK
+// version does not know, or none. It matches ErrApprovalDenied, because an
+// unknown status is never an approval, and its message names the status.
+func newApprovalNotApproved(result *ApprovalResult) *ApprovalError {
+	message := "approval was not given: LumoAuth answered without an approval status"
+	if result != nil && result.Status != "" {
+		message = fmt.Sprintf("approval was not given: LumoAuth answered with the status %q, and only \"approved\" is an approval", result.Status)
+	}
+	return &ApprovalError{
+		BaseError: newError(ErrApprovalDenied, CodeApprovalDenied, message),
+		Approval:  result,
 	}
 }
 
@@ -358,6 +393,8 @@ const (
 	bodyCodeInvalidClient      = "invalid_client"
 	bodyCodeUnauthorizedClient = "unauthorized_client"
 	bodyCodeAccessDenied       = "access_denied"
+	bodyCodeLimitExceeded      = "limit_exceeded"
+	bodyCodeTooManyPending     = "too_many_pending_approvals"
 )
 
 // bodyCodeSentinels gives the sentinel of each body code of body_code_map.
@@ -366,24 +403,98 @@ var bodyCodeSentinels = map[string]error{
 	bodyCodeInvalidClient:      ErrAuthentication,
 	bodyCodeUnauthorizedClient: ErrPermissionDenied,
 	bodyCodeAccessDenied:       ErrPermissionDenied,
+	bodyCodeLimitExceeded:      ErrRateLimited,
+	bodyCodeTooManyPending:     ErrRateLimited,
+}
+
+// LimitError is the cause of an *APIError whose body code is limit_exceeded:
+// the use is over a limit that the organization set (an amount per day, a
+// count per task). errors.As finds it, and the error matches ErrLimitExceeded
+// and ErrRateLimited. Message is the server's explanation. The SDK never
+// repeats such a request by itself.
+type LimitError struct {
+	*BaseError
+	// Limit is the `limit` object of the answer, unchanged: for example
+	// limit_id, reason, window, max_amount, used_amount and currency. Nil
+	// when the answer has none.
+	Limit map[string]any
+	// RetryAfter is the time until the window of the limit starts again:
+	// the `retry_after` of the body, or the Retry-After header. It is 0 for
+	// a window per task, which does not start again.
+	RetryAfter time.Duration
+}
+
+// PendingApprovalsError is the cause of an *APIError whose body code is
+// too_many_pending_approvals: too many approval requests are still pending,
+// so LumoAuth accepts no new one. errors.As finds it, and the error matches
+// ErrTooManyPendingApprovals and ErrRateLimited. Message is the server's
+// explanation. The SDK never repeats such a request by itself.
+type PendingApprovalsError struct {
+	*BaseError
+	// Scope says which count is full, for example "agent".
+	Scope string
+	// MaxPending is the largest number of pending requests, and Pending is
+	// the number that are pending now.
+	MaxPending int
+	Pending    int
+	// RetryAfter is the server's hint for the next attempt: the
+	// `retry_after` of the body, or the Retry-After header. 0 when absent.
+	RetryAfter time.Duration
 }
 
 // withBodyCodeError applies body_code_map: the error then matches the
 // sentinel of the body code's class at any status (StatusCode and Code stay
 // what the server sent). A budget_exceeded answer also gets a *BudgetError
 // as its cause, so it matches ErrBudgetExceeded as well as ErrRateLimited;
-// the returned value stays the *APIError that v1.7.0 returned.
+// the returned value stays the *APIError that v1.7.0 returned. limit_exceeded
+// and too_many_pending_approvals get a *LimitError and a
+// *PendingApprovalsError in the same way.
 func withBodyCodeError(apiErr *APIError, bodyCode string) *APIError {
 	if sentinel, ok := bodyCodeSentinels[bodyCode]; ok {
 		apiErr.kind = sentinel
 	}
-	if bodyCode == bodyCodeBudgetExceeded {
+	body, _ := apiErr.Body.(map[string]any)
+	switch bodyCode {
+	case bodyCodeBudgetExceeded:
 		budgetErr := newBudgetExceeded(nil)
 		budgetErr.Message = apiErr.Message
 		budgetErr.RetryAfter = apiErr.RetryAfter
 		apiErr.cause = budgetErr
+	case bodyCodeLimitExceeded:
+		limit, _ := body["limit"].(map[string]any)
+		apiErr.cause = &LimitError{
+			BaseError:  newError(ErrLimitExceeded, CodeLimitExceeded, apiErr.Message),
+			Limit:      limit,
+			RetryAfter: bodyRetryAfter(body, apiErr.RetryAfter),
+		}
+	case bodyCodeTooManyPending:
+		scope, _ := body["scope"].(string)
+		apiErr.cause = &PendingApprovalsError{
+			BaseError:  newError(ErrTooManyPendingApprovals, CodeTooManyPendingApprovals, apiErr.Message),
+			Scope:      scope,
+			MaxPending: bodyInt(body, "max_pending"),
+			Pending:    bodyInt(body, "pending"),
+			RetryAfter: bodyRetryAfter(body, apiErr.RetryAfter),
+		}
 	}
 	return apiErr
+}
+
+// bodyRetryAfter is the `retry_after` member of an error body in seconds,
+// or the value of the Retry-After header when the body has none.
+func bodyRetryAfter(body map[string]any, header time.Duration) time.Duration {
+	if seconds, ok := body["retry_after"].(float64); ok && seconds > 0 && seconds < 1e9 {
+		return time.Duration(seconds * float64(time.Second))
+	}
+	return header
+}
+
+// bodyInt reads a whole number from a decoded error body, or 0.
+func bodyInt(body map[string]any, name string) int {
+	if number, ok := body[name].(float64); ok && number >= 0 && number < 1e9 && number == float64(int(number)) {
+		return int(number)
+	}
+	return 0
 }
 
 // AsAPIError extracts the *APIError from an error chain, reporting whether

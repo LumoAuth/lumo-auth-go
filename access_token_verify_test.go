@@ -124,11 +124,21 @@ func TestVerifyAccessTokenHappyPath(t *testing.T) {
 		t.Error("Raw claims missing")
 	}
 
-	// A single-string aud and the application/at+jwt typ also pass.
+	// The typ must be exactly at+jwt: the media-type form is refused.
 	token = s.mint(t, nil, map[string]any{"typ": "application/at+jwt"})
-	if _, err := VerifyAccessToken(context.Background(), token, s.opts()); err != nil {
+	if _, err := VerifyAccessToken(context.Background(), token, s.opts()); RejectionReason(err) != TokenRejectedType {
 		t.Errorf("application/at+jwt: %v", err)
 	}
+}
+
+// mustRequireAccessToken builds the middleware or fails the test.
+func mustRequireAccessToken(t *testing.T, opts AccessTokenVerifyOptions) func(http.Handler) http.Handler {
+	t.Helper()
+	protect, err := RequireAccessToken(opts)
+	if err != nil {
+		t.Fatalf("RequireAccessToken: %v", err)
+	}
+	return protect
 }
 
 func TestVerifyAccessTokenRejections(t *testing.T) {
@@ -493,8 +503,10 @@ func TestRequireAccessTokenMiddleware(t *testing.T) {
 	s := newTestTokenSigner(t)
 	signer, _ := NewDPoPSigner()
 	var seen *AccessTokenClaims
-	handler := RequireAccessToken(s.opts())(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var seenRaw string
+	handler := mustRequireAccessToken(t, s.opts())(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen, _ = AccessTokenFromContext(r.Context())
+		seenRaw, _ = RawAccessTokenFromContext(r.Context())
 		w.WriteHeader(204)
 	}))
 
@@ -527,9 +539,13 @@ func TestRequireAccessTokenMiddleware(t *testing.T) {
 
 	// Bearer token.
 	seen = nil
-	rec = call("Bearer "+s.mint(t, nil, nil), "")
-	if rec.Code != 204 || seen == nil || seen.Subject != "agent_agt_1" {
+	good := s.mint(t, nil, nil)
+	rec = call("Bearer "+good, "")
+	if rec.Code != 204 || seen == nil || seen.Subject != "agent_agt_1" || seen.AgentID() != "agt_1" {
 		t.Errorf("bearer: status %d, claims %+v", rec.Code, seen)
+	}
+	if seenRaw != good {
+		t.Error("the handler does not get the raw token")
 	}
 
 	// Invalid token.
@@ -539,8 +555,12 @@ func TestRequireAccessTokenMiddleware(t *testing.T) {
 	}
 	var body map[string]string
 	_ = json.Unmarshal(rec.Body.Bytes(), &body)
-	if body["error"] != "invalid_token" || !strings.Contains(body["error_description"], "audience") {
+	if body["error"] != "invalid_token" || body["error_description"] != tokenInvalidDescription {
 		t.Errorf("body = %v", body)
+	}
+	// The answer does not say which check failed.
+	if answer := rec.Body.String() + strings.Join(rec.Header().Values("WWW-Authenticate"), " "); strings.Contains(answer, "audience") || strings.Contains(answer, "https://other") {
+		t.Errorf("the answer names the failed check: %s", answer)
 	}
 
 	// DPoP-bound token: the proof is checked against the incoming request,
@@ -554,19 +574,19 @@ func TestRequireAccessTokenMiddleware(t *testing.T) {
 	}
 	// Same proof again: replay.
 	rec = call("DPoP "+bound, proof)
-	if rec.Code != 401 || !strings.Contains(rec.Body.String(), "replay") {
+	if rec.Code != 401 || strings.Contains(rec.Body.String(), "replay") || !strings.Contains(rec.Body.String(), "invalid_token") {
 		t.Errorf("replayed proof: status %d body %s", rec.Code, rec.Body.String())
 	}
 	// Bound token as a plain bearer: refused.
 	rec = call("Bearer "+bound, "")
-	if rec.Code != 401 || !strings.Contains(rec.Body.String(), "DPoP authorization scheme") {
+	if rec.Code != 401 || !strings.Contains(rec.Body.String(), "invalid_token") {
 		t.Errorf("bound token as bearer: status %d body %s", rec.Code, rec.Body.String())
 	}
 
 	// RequireDPoP advertises a single DPoP challenge.
 	strict := s.opts()
 	strict.RequireDPoP = true
-	strictHandler := RequireAccessToken(strict)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
+	strictHandler := mustRequireAccessToken(t, strict)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
 	req := httptest.NewRequest("POST", "https://mcp.example.com/mcp", nil)
 	req.Header.Set("Authorization", "Bearer "+s.mint(t, nil, nil))
 	rec = httptest.NewRecorder()
@@ -619,7 +639,7 @@ func TestRequireAccessTokenWhenTheKeysCannotBeRead(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 
-	handler := RequireAccessToken(opts)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	handler := mustRequireAccessToken(t, opts)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Error("the handler must not run")
 	}))
 	r := httptest.NewRequest("GET", "https://mcp.example.com/mcp", nil)

@@ -3,7 +3,6 @@ package lumoauth
 import (
 	"context"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 )
@@ -11,13 +10,6 @@ import (
 // DefaultBaseURL is the LumoAuth cloud instance, used when neither
 // WithBaseURL nor LUMOAUTH_URL supplies one.
 const DefaultBaseURL = "https://app.lumoauth.dev"
-
-// Environment variables read when the corresponding option is not passed.
-const (
-	EnvBaseURL = "LUMOAUTH_URL"
-	EnvOrgID   = "LUMOAUTH_ORG_ID"
-	EnvAPIKey  = "LUMOAUTH_API_KEY"
-)
 
 // Client is the general-purpose LumoAuth API client.
 //
@@ -84,10 +76,12 @@ type clientConfig struct {
 	customDomain string
 	// configErr is a configuration error that the constructor could not
 	// return. Every request and every address of the client returns it.
-	configErr          error
-	orgID              string
-	apiKey             string
-	tokenProvider      TokenProvider
+	configErr     error
+	orgID         string
+	apiKey        string
+	tokenProvider TokenProvider
+	// agentAPIKey is the key of an API-key agent; see httpClient.
+	agentAPIKey        string
 	timeout            time.Duration
 	httpClient         *http.Client
 	skipCertValidation bool
@@ -99,6 +93,7 @@ type clientConfig struct {
 	// credentialOptional lets New build a client without a credential
 	// (WithoutCredential).
 	credentialOptional bool
+	traceparentFunc    TraceparentFunc
 }
 
 // WithBaseURL sets the LumoAuth instance URL. Defaults to $LUMOAUTH_URL,
@@ -217,6 +212,16 @@ func WithDPoP(signer *DPoPSigner) Option {
 	return func(c *clientConfig) { c.dpop = signer }
 }
 
+// WithTraceparentFunc sets the function that gives the W3C traceparent value
+// of each request, for an application that keeps its trace somewhere other
+// than an OpenTelemetry span in the context. The SDK calls it for each
+// request and sends a valid answer; "" or a value that is not valid means
+// that the next source is asked (the OpenTelemetry span of the context, then
+// a new trace). ContextWithTraceparent on a call's context wins over it.
+func WithTraceparentFunc(fn TraceparentFunc) Option {
+	return func(c *clientConfig) { c.traceparentFunc = fn }
+}
+
 // WithUserAgent overrides the User-Agent sent with every request.
 func WithUserAgent(userAgent string) Option {
 	return func(c *clientConfig) { c.userAgent = userAgent }
@@ -227,9 +232,9 @@ func WithUserAgent(userAgent string) Option {
 // WithClientCredentials), unless WithoutCredential is given.
 func New(opts ...Option) (*Client, error) {
 	cfg := &clientConfig{
-		baseURL:   os.Getenv(EnvBaseURL),
-		orgID:     os.Getenv(EnvOrgID),
-		apiKey:    os.Getenv(EnvAPIKey),
+		baseURL:   envValue(EnvBaseURL),
+		orgID:     envValue(EnvOrgID),
+		apiKey:    envValue(EnvAPIKey),
 		timeout:   defaultTimeout,
 		userAgent: userAgent(),
 	}
@@ -238,6 +243,13 @@ func New(opts ...Option) (*Client, error) {
 	}
 	if cfg.baseURL == "" {
 		cfg.baseURL = DefaultBaseURL
+	}
+	if cfg.clientID == "" && cfg.clientSecret == "" {
+		// The pair from the environment, and only as a pair: the secret of
+		// one application is never sent with the ID of another.
+		if id, secret := envValue(EnvClientID), envValue(EnvClientSecret); id != "" && secret != "" {
+			cfg.clientID, cfg.clientSecret = id, secret
+		}
 	}
 	customDomain, err := customDomainFrom(cfg.customDomain)
 	if err != nil {
@@ -273,9 +285,11 @@ func newClient(cfg *clientConfig) *Client {
 	transport.orgID = cfg.orgID
 	transport.apiKey = cfg.apiKey
 	transport.tokenProvider = cfg.tokenProvider
+	transport.agentAPIKey = cfg.agentAPIKey
 	transport.headers = cfg.headers
 	transport.userAgent = cfg.userAgent
 	transport.dpop = cfg.dpop
+	transport.traceparentFunc = cfg.traceparentFunc
 
 	if cfg.httpClient != nil {
 		transport.doer = cfg.httpClient
@@ -297,7 +311,7 @@ func newClient(cfg *clientConfig) *Client {
 		apiKey:       cfg.apiKey,
 		http:         transport,
 	}
-	client.Auth = &AuthResource{http: transport}
+	client.Auth = &AuthResource{http: transport, clientID: cfg.clientID, clientSecret: cfg.clientSecret}
 	client.Permissions = &PermissionsResource{http: transport}
 	client.Zanzibar = &ZanzibarResource{http: transport}
 	client.Abac = &AbacResource{http: transport}
@@ -335,9 +349,15 @@ func (c *Client) DPoP() *DPoPSigner { return c.http.dpop }
 // ── Escape hatches ────────────────────────────────────────────────────
 
 // Do sends an authenticated request to any LumoAuth endpoint and decodes
-// the JSON response into out (pass nil to discard it). The path is joined
-// to the client's base URL; an absolute URL is used as-is. Non-2xx
-// responses become the typed errors in errors.go.
+// the JSON response into out (pass nil to discard it). The path starts with
+// "/" and is joined to the client's base URL. A full http(s) URL is used as
+// it is. Non-2xx responses become the typed errors in errors.go.
+//
+// The client sends its credential only to the origin of its base URL. Do
+// returns a *ValidationError and sends nothing for a URL of another origin
+// (unless the client holds no credential), and for an address that is
+// neither a path with a leading "/" nor a full URL. A redirect to another
+// origin is not followed when the request holds a credential or a body.
 //
 // On a custom domain, give the path without the /orgs/{orgId} segment, or
 // build it with OrgPath. A path that starts with the segment of the

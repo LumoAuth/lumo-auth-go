@@ -30,6 +30,11 @@ const (
 // userinfo, and revoke.
 type AuthResource struct {
 	http *httpClient
+	// clientID and clientSecret are the credentials of
+	// WithClientCredentials: the default client authentication of the calls
+	// that an application makes at the token endpoint.
+	clientID     string
+	clientSecret string
 	// clock is the time source of the polling calls; nil means real time.
 	clock pollClock
 

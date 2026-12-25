@@ -77,6 +77,12 @@ const (
 	RouteAgentsMe               = "agents.me"
 	RouteAgentsRegister         = "agents.register"
 	RouteAgentsReportUsage      = "agents.reportUsage"
+	// Tool-call receipts: which tool calls the agent made and how each was
+	// decided.
+	RouteAgentsReportToolCalls = "agents.reportToolCalls"
+	// Enrollment by code. Both calls carry no credential.
+	RouteAgentsStartEnrollment = "agents.startEnrollment"
+	RouteAgentsPollEnrollment  = "agents.pollEnrollment"
 	// Token vault: the agent's outbound connections and their tokens.
 	RouteAgentsListConnections    = "agents.listConnections"
 	RouteAgentsGetConnectionToken = "agents.getConnectionToken"
@@ -92,6 +98,7 @@ const (
 	// ── Approvals (push-approval-for-actions) ─────────────────────────
 	RouteApprovalsCreate = "approvals.create"
 	RouteApprovalsStatus = "approvals.status"
+	RouteApprovalsRedeem = "approvals.redeem"
 
 	// ── JIT (just-in-time permissions) ────────────────────────────────
 	RouteJitCreateTask    = "jit.createTask"
@@ -101,6 +108,7 @@ const (
 	RouteJitRequestStatus = "jit.requestStatus"
 	RouteJitToken         = "jit.token"
 	RouteJitPending       = "jit.pending"
+	RouteJitRedeem        = "jit.redeem"
 
 	// ── AAuth (agent auth protocol) ───────────────────────────────────
 	RouteAAuthAgentToken     = "aauth.agentToken"
@@ -185,6 +193,11 @@ var Routes = map[string]Route{
 	RouteAgentsMe:               {"GET", orgBase + "/agents/me"},
 	RouteAgentsRegister:         {"POST", orgBase + "/agents/register"},
 	RouteAgentsReportUsage:      {"POST", orgBase + "/agents/me/usage"},
+	RouteAgentsReportToolCalls:  {"POST", orgBase + "/agents/me/tool-calls"},
+	// Enrollment by code: public, and the server refuses a request that
+	// carries a credential.
+	RouteAgentsStartEnrollment: {"POST", orgBase + "/agents/enrollments"},
+	RouteAgentsPollEnrollment:  {"POST", orgBase + "/agents/enrollments/token"},
 	// Token vault, with the agent's own token.
 	RouteAgentsListConnections:    {"GET", orgBase + "/agents/me/connections"},
 	RouteAgentsGetConnectionToken: {"POST", orgBase + "/agents/me/connections/{connectionId}/token"},
@@ -202,6 +215,8 @@ var Routes = map[string]Route{
 	// ── Approvals ─────────────────────────────────────────────────────
 	RouteApprovalsCreate: {"POST", orgBase + "/agents/me/approvals"},
 	RouteApprovalsStatus: {"GET", orgBase + "/agents/me/approvals/{token}/status"},
+	// knownDrift: the server serves it; openapi.json does not list it yet.
+	RouteApprovalsRedeem: {"POST", orgBase + "/agents/me/approvals/{token}/redeem"},
 
 	// ── JIT (just-in-time permissions) ────────────────────────────────
 	RouteJitCreateTask:    {"POST", orgBase + "/jit/task"},
@@ -211,6 +226,7 @@ var Routes = map[string]Route{
 	RouteJitRequestStatus: {"GET", orgBase + "/jit/request/{requestId}/status"},
 	RouteJitToken:         {"POST", orgBase + "/jit/request/{requestId}/token"},
 	RouteJitPending:       {"GET", orgBase + "/jit/pending"},
+	RouteJitRedeem:        {"POST", orgBase + "/jit/redeem"},
 
 	// ── AAuth (agent auth protocol) ───────────────────────────────────
 	RouteAAuthAgentToken:     {"POST", orgBase + "/aauth/agent/token"},
