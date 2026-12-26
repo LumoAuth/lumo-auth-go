@@ -262,7 +262,9 @@ func RouteNames() []string {
 //	// → "/orgs/acme-corp/api/v1/abac/check"
 //
 // A missing or empty placeholder value is a ConfigError rather than a
-// server-side 404: an absent org ID should fail loudly at the call site.
+// server-side 404: an absent org ID should fail loudly at the call site. The
+// values "." and ".." are a ValidationError: in a path they name another
+// route, also when they are percent-encoded.
 func BuildPath(template string, params map[string]string) (string, error) {
 	var b strings.Builder
 	rest := template
@@ -285,10 +287,21 @@ func BuildPath(template string, params map[string]string) (string, error) {
 			return "", configErrorf(
 				"missing route parameter %q for path %s", name, template)
 		}
+		if err := checkPathParameter(name, value); err != nil {
+			return "", err
+		}
 		b.WriteString(rest[:open])
 		b.WriteString(url.PathEscape(value))
 		rest = rest[close+1:]
 	}
+}
+
+// checkPathParameter refuses a value that is a dot segment of a path.
+func checkPathParameter(name, value string) error {
+	if value == "." || value == ".." {
+		return validationErrorf("the route parameter %q must not be a dot segment (\".\" or \"..\")", name)
+	}
+	return nil
 }
 
 // RoutePath looks up a route and builds its concrete path in one call. The

@@ -333,18 +333,25 @@ the token lacks a scope, the server answers 403. The error lists the missing sco
 | `WithBaseURL(url)` | The LumoAuth instance | `$LUMOAUTH_URL`, then `https://app.lumoauth.dev` |
 | `WithOrgID(slug)` | The organization slug. Not needed with a custom domain. | `$LUMOAUTH_ORG_ID` |
 | `WithCustomDomain(domain)` | The organization's own domain, for example `auth.acme.com`. It wins over the base URL. See [Use a custom domain](#use-a-custom-domain). | `$LUMOAUTH_CUSTOM_DOMAIN` |
-| `WithAPIKey(key)` | An organization API key, sent as `X-API-Key` | `$LUMOAUTH_API_KEY` |
-| `WithAccessToken(token)` | A fixed bearer token | none |
-| `WithTokenProvider(fn)` | A function that returns a bearer token for each request; use it for tokens that you refresh | none |
+| `WithAPIKey(key)` | An organization API key, sent as `X-API-Key`. An empty value means no key. | `$LUMOAUTH_API_KEY` |
+| `WithAccessToken(token)` | A fixed bearer token. An empty one is a `ConfigError`. | none |
+| `WithTokenProvider(fn)` | A function that returns a bearer token for each request; use it for tokens that you refresh. When it returns an empty token, the request fails and the API key does not take its place. | none |
 | `WithClientCredentials(id, secret)` | The client ID and client secret of a confidential application, for `client.Poppy`, `Auth.RequestTransactionToken`, `Auth.RequestIdentityAssertion` and `Auth.RedeemIdentityAssertion` | none |
 | `WithTimeout(d)` | The timeout of each request | 30 seconds |
 | `WithHTTPClient(c)` | Your own `*http.Client`, for proxies or instrumentation | a new client |
 | `WithHeader(name, value)` | An extra header on every request | none |
 | `WithUserAgent(ua)` | The `User-Agent` header | `lumoauth-go/` followed by the SDK's version |
-| `WithSkipCertValidation()` | Turns off TLS verification. Use it for local development only. | off |
+| `WithSkipCertValidation()` | Turns off TLS verification for this client only, on a copy of your `*http.Client`. Use it for local development only. | off |
 | `WithDPoP(signer)` | Binds every token the client obtains to a DPoP key, and presents bound tokens with the `DPoP` scheme. See [DPoP](#bind-tokens-to-a-key-with-dpop). | off |
 | `WithTraceparentFunc(fn)` | A function that gives the W3C `traceparent` of each request. See [Trace context](#trace-context). | the OpenTelemetry span of the context, then a new trace |
 | `WithoutCredential()` | Lets `New` build a client without a credential, for addresses and the calls that authenticate themselves | off |
+
+A credential with a line break, another control character or white space only is a `ConfigError`.
+The message never shows the value. Clients, options and answers that hold a secret print
+`[redacted]` in its place with `fmt` and `log/slog`; `encoding/json` still writes it.
+
+The SDK reads at most 32 MiB of an answer, and at most 1 MiB of a key set or a metadata
+document. A larger answer is a `ValidationError`.
 
 `New` returns a `ConfigError` when no credential is configured. It needs an API key, an
 access token, a token provider or client credentials, unless you pass `WithoutCredential()`.
@@ -458,6 +465,10 @@ allowed, err := client.Permissions.Check(ctx, "document.edit", &lumoauth.CheckOp
     UserID: "01a176cb-4095-7bb1-b3fe-7a9b8943e0cf",
 })
 ```
+
+An empty `UserID` asks about the caller, which is your application for an API key. When the ID
+comes from a variable, build the options with `CheckOptionsForUser(id)` or
+`CheckOptionsForAgent(id)`. They return an error for an empty ID.
 
 The SDK sends the ID as the request's `subject`. Asking about someone other than yourself needs
 the `authz:check` scope. An organization API key can hold the
@@ -692,6 +703,11 @@ auth, err := lumoauth.NewWebAuth(lumoauth.WebConfig{
     Store:    store, // a Redis or database store works the same way
 })
 ```
+
+At each sign-in the SDK deletes the store's old entry and saves the session under a new ID, so
+a cookie from before the sign-in is never signed in. Your store must delete an entry that is
+saved with a negative `Options.MaxAge` and create an ID for a session without one. The gorilla
+stores do both. When the store gives no new ID, the sign-in fails.
 
 Sessions written by v1.7.0 and earlier (a signed cookie without encryption) are still read with
 the same `SessionSecret`, so an upgrade signs nobody out. The next save writes the encrypted
@@ -1772,12 +1788,35 @@ How a request is decided:
   900 seconds (`JitMaxTTL`).
 
 `CallWithEscalation` handles the request for you. When a resource answers 403 with an
-`Insufficient-Authorization-Details` header, it requests exactly the permission that the
-header names, gets a JIT token and retries once.
+`Insufficient-Authorization-Details` header, it requests the permission that the header names,
+gets a JIT token and retries once. The API writes that header, so you say which permissions the
+agent may request:
 
 ```go
-resp, err := jit.CallWithEscalation(ctx, http.MethodGet, "https://api.example.com/reports/q4", nil, nil)
+resp, err := jit.CallWithEscalation(ctx, http.MethodGet, "https://api.example.com/reports/q4", nil,
+    &lumoauth.RequestPermissionOptions{
+        AllowedOrigins: []string{"https://api.example.com"}, // may get the agent's token
+        AllowedDetails: []map[string]any{
+            {"type": "file_access", "actions": []string{"read"}, "identifier": "report_q4"},
+        },
+    })
 ```
+
+- The first request carries the agent's token. It goes to LumoAuth, and to the origins in
+  `AllowedOrigins`. A URL with another origin is a `ValidationError`, and nothing is sent.
+- An entry of `AllowedOrigins` is an exact origin without a path, with `https`, or `http` for a
+  loopback host. Write the list in your code. Never build it from the URL of the call, because
+  that URL can come from a model or from the result of a tool.
+- `AllowedDetails` allows a permission that is no broader than one entry. The type is the same,
+  and every action and location is in the entry's list. Every other member, such as the
+  identifier or an amount, is equal.
+- The permission and the entry must have the same members. A permission without a member that
+  the entry names, or with one that it does not name, is refused. `"*"` is not a wildcard here.
+- `AllowDetails` is a function in its place. It gets the requested permission and the origin of
+  the API and returns a `bool`. Use it for other rules, such as a largest amount.
+- Without either, such a 403 is a `ConfigError`. A permission that is not allowed is an error
+  that matches `ErrPermissionDenied`. Nothing is requested in both cases.
+- The URL must be `https`, or `http` on a loopback host. A redirect comes back as the answer.
 
 To act for a user, call `jit.DelegateOnBehalfOf(ctx, userToken)` before you create the task.
 The JIT tokens then name both the user and the agent.
@@ -1925,6 +1964,10 @@ err = chain.HandleConsentCallback(ctx, "session-1", code)
 var out map[string]any
 err = chain.Do(ctx, "session-1", http.MethodGet, "/orgs/acme-corp/api/v1/documents", nil, &out)
 
+// The delegated token goes to LumoAuth only. For another API, list its origin.
+err = chain.Do(ctx, "session-1", http.MethodGet, "https://api.example.com/documents", nil, &out,
+    lumoauth.WithAllowedOrigins("https://api.example.com"))
+
 // Hand the delegation to a sub-agent. A chain holds at most 5 actors (MaxDelegationDepth).
 subToken, err := chain.DelegateToSubAgent(ctx, "session-1", subAgentToken, "documents:read")
 
@@ -2070,10 +2113,12 @@ The transport:
 - sends a DPoP-bound token (`AgentConfig.DPoP`) with the DPoP scheme and a new proof for each
   request, and sends the request again once when the server asks for a DPoP nonce;
 - reads the protected resource metadata (RFC 9728) once when the server answers 401 with a
-  `resource_metadata` address. Without `Resource`, it learns the resource from there. It sends
-  no token when the metadata names a resource on another origin, or does not list the agent's
-  organization as an authorization server. A configured `Resource` that differs from the
-  server's is a `ConfigError`;
+  `resource_metadata` address, which must be on the server's own origin. Without `Resource`, it
+  learns the resource from there, and the resource must be the address that you called. Set
+  `Resource` for a server that is registered with a shorter address, such as its origin. The
+  transport sends no token when the metadata names another resource, or does not list the
+  agent's organization as an authorization server. A configured `Resource` that differs from
+  the server's is a `ConfigError`;
 - sends a request again once with a new token after a 401, and returns the second 401 as it is.
 
 A 403 (`insufficient_scope`) comes back unchanged: the agent's token already holds every scope
@@ -2528,9 +2573,11 @@ The check is local. It never asks UserInfo whether a token is valid, and it does
 revocation. A rejection is a `ValidationError` whose `Reason` is one of the `TokenRejected*`
 constants. `RejectionReason(err)` reads it.
 
-The keys come from `{issuer}/.well-known/openid-configuration` and are cached per issuer. A
-token that names an unknown `kid` causes at most one new fetch in 30 seconds. Pass `JWKS` to
-supply the keys yourself, or `KeyCache` (`NewAccessTokenKeyCache`) to control the cache.
+The keys come from `{issuer}/.well-known/openid-configuration` and are cached per issuer
+for 10 minutes. A token that names an unknown `kid` causes at most one new fetch in 30 seconds.
+While LumoAuth cannot be reached, the last keys stay usable until one hour after they were
+fetched. Pass `JWKS` to supply the keys yourself, or `KeyCache` (`NewAccessTokenKeyCache`) to
+control the cache. Its `ttl` is 10 minutes at most.
 
 For an organization on a [custom domain](#use-a-custom-domain), set `CustomDomain` in place
 of `OrgID`. The trusted issuer is then the bare domain, and the SDK reads the keys through
@@ -2952,7 +2999,8 @@ if err != nil {
 }
 
 // The token is bound to the agent's key. Check that the request was signed with that key,
-// or a stolen token would pass.
+// or a stolen token would pass. body is the request body; read it with a limit
+// (http.MaxBytesReader).
 if err := claims.VerifyProofOfPossession(req, body); err != nil {
     return err
 }
@@ -2972,10 +3020,23 @@ if !claims.HasScope("read") {
 It always rejects HMAC and `none` algorithms. The algorithm must also match the type of the
 published key.
 
-For a busy server, cache the issuer's keys:
+`VerifyProofOfPossession` checks the signature of the request:
+
+- The signature must cover the method, the host, the path, the query when there is one, the body
+  digest, the content type and the `Authorization` header. The SDK's signer covers all of them.
+- It must be at most 300 seconds old and at most 30 seconds in the future.
+- Its nonce works once. A second call with the same request is refused, so verify each request
+  one time only.
+
+The used nonces are kept in the memory of the process. When your API runs in several processes,
+call `VerifyProofOfPossessionWithOptions` with a shared `ReplayCache`. Its `MaxAge` option sets
+a shorter time.
+
+`VerifyAuthToken` keeps the issuer's keys for 10 minutes and fetches them again at most once in
+30 seconds for an unknown `kid`. To hold the keys yourself, use a cache of your own:
 
 ```go
-cache := lumoauth.NewJWKSCache(issuer, time.Hour, nil)
+cache := lumoauth.NewJWKSCache(issuer, 5*time.Minute, nil) // 10 minutes at most
 keys, err := cache.Get(ctx)
 claims, err := lumoauth.VerifyAuthToken(ctx, token, lumoauth.VerifyOptions{
     Issuer: issuer, Resource: resource, JWKS: keys,
@@ -2985,7 +3046,7 @@ claims, err := lumoauth.VerifyAuthToken(ctx, token, lumoauth.VerifyOptions{
 For an organization on a [custom domain](#use-a-custom-domain), set
 `VerifyOptions.CustomDomain` and leave `Issuer` empty. The keys then come from
 `https://auth.acme.com/api/v1/aauth/jwks.json`, and
-`NewJWKSCacheForCustomDomain("auth.acme.com", time.Hour, nil)` caches them. The trusted
+`NewJWKSCacheForCustomDomain("auth.acme.com", 5*time.Minute, nil)` caches them. The trusted
 issuer is not the bare domain: AAuth tokens name the platform form of the issuer on every
 host. The SDK reads it from the domain's issuer metadata document. See
 [AAuth on a custom domain](#aauth-on-a-custom-domain).
@@ -3085,8 +3146,9 @@ api := lumoauthclient.NewAPIClient(cfg)
 ```
 
 `APIConfig` sets exactly one credential header, the one that matches the client's credential.
-It reads the current bearer token, so call it again after the token changes. On a custom
-domain the generated client also needs `WithOrgID`; see
+It reads the current bearer token, so call it again after the token changes. Use its
+`HTTPClient`: it does not follow a redirect that would take the credential to another origin.
+On a custom domain the generated client also needs `WithOrgID`; see
 [Use a custom domain](#use-a-custom-domain).
 
 ## Errors
@@ -3237,7 +3299,7 @@ API keys are not accepted on ABAC routes.
 | `RequestIdentityAssertion(ctx, params)`, `RedeemIdentityAssertion(ctx, params)` | Cross App Access (ID-JAG): exchanges an ID token for an identity assertion, and presents an assertion for an access token |
 | `Revoke(ctx, params)` | Revokes an access or refresh token |
 | `EndSessionURL(params)` | Builds the end-session (RP-initiated logout) URL |
-| `UserInfo(ctx, accessToken)` | The OpenID Connect UserInfo claims |
+| `UserInfo(ctx, accessToken)`, `UserInfoForToken(ctx, accessToken)` | The OpenID Connect UserInfo claims. `UserInfo` with an empty token uses the client's own credential; `UserInfoForToken` refuses an empty token. |
 | `DeviceAuthorization(ctx, params)`, `PollDeviceToken(ctx, deviceCode, opts)` | The device authorization grant (RFC 8628) |
 | `PushAuthorizationRequest(ctx, params, auth)` | Pushed authorization request (RFC 9126); `AuthorizationURL` with `RequestURI` builds the redirect |
 | `BackchannelAuthorize(ctx, params)`, `PollBackchannelToken(ctx, authReqID, opts)` | OpenID CIBA for an application (poll mode) |
@@ -3301,7 +3363,7 @@ All of them need an agent credential. Portal test tokens are refused.
 | `Delegation.ApplicationConsentURL(params)` | The sign-in URL of your application for a delegation (PKCE, optional `offline_access`) |
 | `DelegationChain.ConsentURL`, `HandleConsentCallback`, `ConsentState` | The person signs in to your application; the application redeems the code |
 | `DelegationChain.SetUserTokens`, `SetUserToken` | Register tokens that you already hold |
-| `DelegationChain.Exchange`, `ExchangeForResource`, `DelegatedToken`, `Do`, `DoRaw` | Use the delegation |
+| `DelegationChain.Exchange`, `ExchangeForResource`, `DelegatedToken`, `Do`, `DoRaw` | Use the delegation. `WithAllowedOrigins(origins...)` lists other origins that `Do` and `DoRaw` may send the delegated token to |
 | `DelegationChain.DelegateToSubAgent`, `DelegateToSubAgentForResource` | Extend the chain to a sub-agent |
 | `DelegationChain.Revoke`, `RevokeAll`, `Forget` | End delegations: the application revokes the refresh token (`ErrDelegationNotRevoked` when only local state could be dropped) |
 | `ParseActorChain(token)`, `TokenSubject(token)` | Read claims for audit, without verification |
@@ -3349,7 +3411,7 @@ scopes include `poppy:verify`. They send HTTP Basic and no other credential.
 | `NewJITContext(source, opts...)` | A JIT context over an `Agent` or any `TokenSource` |
 | `NewDelegationChainForApplication(agent, app)` | A delegation manager whose consent goes through your application |
 | `NewDelegationChain(agent, redirectURI)` | Deprecated: its consent flow cannot work with an agent's ID |
-| `VerifyAuthToken`, `NewJWKSCache`, `NewJWKSCacheForCustomDomain`, `FetchIssuerJWKS` | Verify AAuth tokens |
+| `VerifyAuthToken`, `AAuthClaims.VerifyProofOfPossession`, `AAuthClaims.VerifyProofOfPossessionWithOptions`, `NewJWKSCache`, `NewJWKSCacheForCustomDomain`, `FetchIssuerJWKS` | Verify AAuth tokens |
 | `VerifyAccessToken`, `RequireAccessToken`, `AccessTokenFromContext`, `RawAccessTokenFromContext`, `DPoPRequestFromHTTP`, `NewAccessTokenKeyCache`, `NewAccessTokenKeyCacheForCustomDomain`, `FetchAccessTokenJWKS`, `NewMemoryReplayCache`, `RejectionReason` | Verify LumoAuth access tokens in an API or an MCP server |
 | `VerifyJitToken`, `OrgIDFromIssuer` | Verify a JIT approval in an MCP server |
 | `VerifyTransactionToken(ctx, token, opts)` | Verify a transaction token in an internal service |

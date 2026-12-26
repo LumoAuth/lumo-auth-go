@@ -79,7 +79,9 @@ func TestContractApprovalCreateCases(t *testing.T) {
 			result, err := client.Approvals.Create(context.Background(), approvalParamsOf(t, tc.Input))
 
 			var outcome string
-			if json.Unmarshal(tc.Result, &outcome) == nil && strings.HasPrefix(outcome, "raise") {
+			// The vector exempts Go here: "" is the zero value and means "not given".
+			goSendsNoMember := tc.Name == "empty on_behalf_of"
+			if json.Unmarshal(tc.Result, &outcome) == nil && strings.HasPrefix(outcome, "raise") && !goSendsNoMember {
 				if !errors.Is(err, ErrValidation) || result != nil || len(bodies) != 0 {
 					t.Fatalf("result = %+v, err = %v, %d requests; want a ValidationError before any request", result, err, len(bodies))
 				}

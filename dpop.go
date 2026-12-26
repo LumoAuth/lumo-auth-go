@@ -342,6 +342,9 @@ func (s *DPoPSigner) AuthorizeRequest(req *http.Request, accessToken string) err
 	if accessToken == "" {
 		return NewValidationError("an access token is required")
 	}
+	if err := checkCredential("the access token", accessToken); err != nil {
+		return err
+	}
 	if !DPoPBound(accessToken) {
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 		req.Header.Del(DPoPHeader)

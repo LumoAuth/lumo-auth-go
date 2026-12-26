@@ -286,7 +286,8 @@ func ExampleNewDelegationChainForApplication() {
 	}
 
 	// 3. Call as "agent acting for user". The exchange happens on demand.
-	resp, err := chain.DoRaw(ctx, "session-1", http.MethodGet, "https://api.example.com/documents", nil)
+	resp, err := chain.DoRaw(ctx, "session-1", http.MethodGet, "https://api.example.com/documents", nil,
+		lumoauth.WithAllowedOrigins("https://api.example.com"))
 	if err != nil {
 		log.Fatal(err)
 	}

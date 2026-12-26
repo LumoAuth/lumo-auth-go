@@ -2,10 +2,11 @@ package lumoauth
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -89,8 +90,9 @@ type VerifyOptions struct {
 	// Resource is your resource identifier; it must equal the token's
 	// audience. Required.
 	Resource string
-	// JWKS supplies the issuer's keys directly, skipping the fetch. Use
-	// it with a cache in front of a hot path.
+	// JWKS supplies the issuer's keys directly, skipping the fetch. Without
+	// it the keys are kept in a process-wide cache for 10 minutes, with one
+	// refetch in 30 seconds for an unknown kid.
 	JWKS *JWKS
 	// HTTPClient fetches the JWKS. Defaults to a 30s-timeout client.
 	HTTPClient *http.Client
@@ -160,8 +162,18 @@ func VerifyAuthToken(ctx context.Context, token string, opts VerifyOptions) (*AA
 
 	jwks := opts.JWKS
 	if jwks == nil {
-		if jwks, err = fetchAAuthJWKS(ctx, source.jwksURL, opts.HTTPClient); err != nil {
+		cache := sharedAAuthKeys.at(source.jwksURL)
+		fetch := func(ctx context.Context) (*JWKS, error) {
+			return fetchAAuthJWKS(ctx, source.jwksURL, opts.HTTPClient)
+		}
+		if jwks, err = cache.get(ctx, fetch); err != nil {
 			return nil, err
+		}
+		if _, known := jwks.Find(kid); !known {
+			// The issuer may have rotated its keys since the last fetch.
+			if jwks, err = cache.refetch(ctx, fetch); err != nil {
+				return nil, err
+			}
 		}
 	}
 	jwk, found := jwks.Find(kid)
@@ -218,14 +230,56 @@ func VerifyAuthToken(ctx context.Context, token string, opts VerifyOptions) (*AA
 // body must be the exact bytes the request carried, since Content-Digest
 // is computed over them.
 //
-// The check is narrower than the one LumoAuth applies to its own endpoints.
-// It does not require a recent `created`, a new nonce, a Content-Digest
-// header or any particular covered component, and it reads only the
-// `created` and `nonce` parameters. LumoAuth requires @method, @authority,
-// @path and signature-key to be covered, `created` within 60 seconds and a
-// single-use nonce. Apply those checks yourself to stop a captured request
-// from being replayed.
+// As LumoAuth does for its own endpoints, it requires the signature to cover
+// @method, @authority, @path, signature-key, content-digest, content-type and
+// authorization, and @query when the URL has a query. Its `created` must be at
+// most 300 seconds old, and its nonce works once: a second call with the same
+// request is refused, so verify each request once. The nonces are kept in
+// this process. For an API with several processes, or for a shorter time, use
+// VerifyProofOfPossessionWithOptions.
 func (c *AAuthClaims) VerifyProofOfPossession(r *http.Request, body []byte) error {
+	return c.VerifyProofOfPossessionWithOptions(r, body, ProofOfPossessionOptions{})
+}
+
+// ProofOfPossessionOptions configures VerifyProofOfPossessionWithOptions.
+type ProofOfPossessionOptions struct {
+	// MaxAge is how old the `created` value of the signature may be. The
+	// default (0) means 300 seconds, which is also the largest value; a larger
+	// or a negative one is a *ConfigError. A value of more than 30 seconds in
+	// the future is always refused.
+	MaxAge time.Duration
+	// ReplayCache stores the nonces that were used. The default is an
+	// in-memory cache of this process. An API with several processes needs a
+	// shared store.
+	ReplayCache ReplayCache
+
+	// now replaces the clock in tests.
+	now func() time.Time
+}
+
+const (
+	// proofMaxAge is the default and the largest ProofOfPossessionOptions.MaxAge.
+	proofMaxAge = 300 * time.Second
+	// proofMaxFuture is how far `created` may lie in the future.
+	proofMaxFuture = 30 * time.Second
+	// proofNonceMinBytes is the least entropy of a nonce, as at LumoAuth.
+	proofNonceMinBytes = 12
+)
+
+// defaultProofReplayCache backs VerifyProofOfPossession. It is separate from
+// the cache of the DPoP proofs, so that neither can fill the other.
+var defaultProofReplayCache = &MemoryReplayCache{maxSize: 100_000}
+
+// VerifyProofOfPossessionWithOptions is VerifyProofOfPossession with another
+// time window or another store for the nonces.
+func (c *AAuthClaims) VerifyProofOfPossessionWithOptions(r *http.Request, body []byte, opts ProofOfPossessionOptions) error {
+	maxAge := opts.MaxAge
+	if maxAge == 0 {
+		maxAge = proofMaxAge
+	}
+	if maxAge < 0 || maxAge > proofMaxAge {
+		return NewConfigError("MaxAge must be between 1 and 300 seconds: a longer time accepts a request that was captured long before")
+	}
 	if c.Confirmation.JWK.Kty == "" {
 		return NewValidationError("the token has no cnf.jwk claim to verify against")
 	}
@@ -244,13 +298,24 @@ func (c *AAuthClaims) VerifyProofOfPossession(r *http.Request, body []byte) erro
 	if err != nil {
 		return err
 	}
+	if err := checkCoveredComponents(components, r.URL.RawQuery != ""); err != nil {
+		return err
+	}
+	now := time.Now()
+	if opts.now != nil {
+		now = opts.now()
+	}
+	if created < now.Add(-maxAge).Unix() || created > now.Add(proofMaxFuture).Unix() {
+		return validationErrorf("the signature was created more than %d seconds ago or more than 30 seconds ahead", int(maxAge/time.Second))
+	}
+	if raw, err := b64urlDecode(nonce); err != nil || len(raw) < proofNonceMinBytes {
+		return validationErrorf("the nonce of the signature must be base64url of at least %d bytes", proofNonceMinBytes)
+	}
 
 	// Content-Digest must match the body actually received, or an
 	// attacker could replay a signature over different content.
-	if digest := r.Header.Get("Content-Digest"); digest != "" {
-		if digest != ContentDigestSHA256(body) {
-			return NewValidationError("Content-Digest does not match the request body")
-		}
+	if r.Header.Get("Content-Digest") != ContentDigestSHA256(body) {
+		return NewValidationError("Content-Digest is missing or does not match the request body")
 	}
 
 	// The AAuth profile covers @authority and @path, never the scheme.
@@ -264,14 +329,15 @@ func (c *AAuthClaims) VerifyProofOfPossession(r *http.Request, body []byte) erro
 	}
 
 	values := map[string]string{
-		"@method":        strings.ToUpper(r.Method),
-		"@authority":     strings.ToLower(r.Host),
-		"@path":          path,
-		"@query":         query,
-		"signature-key":  r.Header.Get("Signature-Key"),
-		"content-digest": r.Header.Get("Content-Digest"),
-		"content-type":   r.Header.Get("Content-Type"),
-		"authorization":  r.Header.Get("Authorization"),
+		"@method":    strings.ToUpper(r.Method),
+		"@authority": strings.ToLower(r.Host),
+		"@path":      path,
+		"@query":     query,
+	}
+	for _, component := range components {
+		if !strings.HasPrefix(component, "@") {
+			values[component] = r.Header.Get(component)
+		}
 	}
 
 	publicKey, err := c.Confirmation.JWK.PublicKey()
@@ -281,6 +347,43 @@ func (c *AAuthClaims) VerifyProofOfPossession(r *http.Request, body []byte) erro
 	base := BuildSignatureBase(components, values, created, nonce)
 	if !VerifySignatureBase(base, signature, publicKey) {
 		return NewValidationError("proof-of-possession signature verification failed")
+	}
+
+	// Recorded only after the signature verified, so that a request that is
+	// not signed by the agent uses up no nonce and no memory.
+	thumbprint, err := c.Confirmation.JWK.Thumbprint()
+	if err != nil {
+		return err
+	}
+	cache := opts.ReplayCache
+	if cache == nil {
+		cache = defaultProofReplayCache
+	}
+	// A digest: the sender chooses the length of the nonce.
+	used := sha256.Sum256([]byte(values["@authority"] + "\n" + thumbprint + "\n" + nonce))
+	if cache.Seen("aauth:"+b64url(used[:]), maxAge+proofMaxFuture+dpopReplayMargin) {
+		return NewValidationError("this signed request was already used (nonce replay)")
+	}
+	return nil
+}
+
+// checkCoveredComponents requires the components that every AAuth signer
+// covers, and refuses a derived component that is not known here.
+func checkCoveredComponents(components []string, hasQuery bool) error {
+	covered := map[string]bool{}
+	for _, component := range components {
+		if strings.HasPrefix(component, "@") && component != "@query" && !slices.Contains(AAuthCoveredComponents, component) {
+			return validationErrorf("the signature covers %q, which this SDK cannot check", component)
+		}
+		covered[component] = true
+	}
+	for _, required := range AAuthCoveredComponents {
+		if !covered[required] {
+			return validationErrorf("the signature does not cover %q", required)
+		}
+	}
+	if covered["@query"] != hasQuery {
+		return NewValidationError("the signature must cover @query when the URL has a query, and only then")
 	}
 	return nil
 }
@@ -330,52 +433,34 @@ func (s *aauthIssuerSource) issuer(ctx context.Context, httpClient *http.Client)
 	if s.configured != "" {
 		return s.configured, nil
 	}
-	return sharedAAuthIssuers.get(ctx, s.metadataURL, httpClient)
-}
-
-// aauthIssuerCache keeps the issuer that each metadata document named.
-type aauthIssuerCache struct {
-	mu      sync.Mutex
-	entries map[string]aauthIssuerEntry
-}
-
-type aauthIssuerEntry struct {
-	issuer    string
-	expiresAt time.Time
+	return sharedAAuthIssuers.at(s.metadataURL).get(ctx, func(ctx context.Context) (string, error) {
+		return fetchAAuthIssuer(ctx, s.metadataURL, httpClient)
+	})
 }
 
 // aauthIssuerTTL is how long an issuer that was read from a metadata
 // document is used before the document is read again.
 const aauthIssuerTTL = time.Hour
 
-var sharedAAuthIssuers = &aauthIssuerCache{entries: map[string]aauthIssuerEntry{}}
+var (
+	// sharedAAuthIssuers keeps the issuer that each metadata document named.
+	sharedAAuthIssuers = &fetchCaches[string]{maxAge: aauthIssuerTTL, maxStale: aauthIssuerTTL}
+	// sharedAAuthKeys keeps the key set of each address.
+	sharedAAuthKeys = &fetchCaches[*JWKS]{maxAge: keySetMaxAge, maxStale: keySetMaxStale}
+)
 
-func (c *aauthIssuerCache) get(ctx context.Context, metadataURL string, httpClient *http.Client) (string, error) {
-	c.mu.Lock()
-	entry, ok := c.entries[metadataURL]
-	c.mu.Unlock()
-	if ok && time.Now().Before(entry.expiresAt) {
-		return entry.issuer, nil
-	}
-
+// fetchAAuthIssuer reads the issuer from a metadata document.
+func fetchAAuthIssuer(ctx context.Context, metadataURL string, httpClient *http.Client) (string, error) {
 	transport := newHTTPClient("")
 	transport.userAgent = userAgent()
 	if httpClient != nil {
 		transport.doer = httpClient
 	}
 	var metadata AAuthIssuerMetadata
-	if err := transport.do(ctx, http.MethodGet, metadataURL, &request{NoAuth: true}, &metadata); err != nil {
+	if err := transport.do(ctx, http.MethodGet, metadataURL, &request{NoAuth: true, MaxBody: maxMetadataBody}, &metadata); err != nil {
 		return "", err
 	}
-	issuer, err := aauthIssuerFromMetadata(metadata.Issuer)
-	if err != nil {
-		return "", err
-	}
-
-	c.mu.Lock()
-	c.entries[metadataURL] = aauthIssuerEntry{issuer: issuer, expiresAt: time.Now().Add(aauthIssuerTTL)}
-	c.mu.Unlock()
-	return issuer, nil
+	return aauthIssuerFromMetadata(metadata.Issuer)
 }
 
 // aauthJWKSPath is the path of the AAuth key set below a platform issuer.
@@ -406,7 +491,7 @@ func fetchAAuthJWKS(ctx context.Context, jwksURL string, httpClient *http.Client
 	}
 
 	var jwks JWKS
-	if err := transport.do(ctx, http.MethodGet, jwksURL, &request{NoAuth: true}, &jwks); err != nil {
+	if err := transport.do(ctx, http.MethodGet, jwksURL, &request{NoAuth: true, MaxBody: maxMetadataBody}, &jwks); err != nil {
 		return nil, err
 	}
 	if len(jwks.Keys) == 0 {
@@ -415,31 +500,36 @@ func fetchAAuthJWKS(ctx context.Context, jwksURL string, httpClient *http.Client
 	return &jwks, nil
 }
 
-// JWKSCache caches an issuer's JWKS for a TTL, so a busy resource server
-// verifies tokens without fetching keys on every request. The zero value
-// is not usable — build one with NewJWKSCache.
+// JWKSCache caches an issuer's JWKS for a TTL of at most 10 minutes. While
+// the keys cannot be read again, the last ones stay usable until one hour
+// after they were fetched. VerifyAuthToken keeps such a cache by itself, so
+// you need this type only to hold the keys yourself. The zero value is not
+// usable — build one with NewJWKSCache.
 type JWKSCache struct {
 	jwksURL    string
-	ttl        time.Duration
 	httpClient *http.Client
 
-	mu        sync.Mutex
-	keys      *JWKS
-	expiresAt time.Time
+	fetchCache[*JWKS]
 }
 
-// NewJWKSCache builds a cache for one issuer. A ttl of 0 means one hour.
-func NewJWKSCache(issuer string, ttl time.Duration, httpClient *http.Client) *JWKSCache {
-	if ttl <= 0 {
-		ttl = time.Hour
+func newJWKSCache(jwksURL string, ttl time.Duration, httpClient *http.Client) *JWKSCache {
+	return &JWKSCache{
+		jwksURL: jwksURL, httpClient: httpClient,
+		fetchCache: fetchCache[*JWKS]{maxAge: keySetTTL(ttl), maxStale: keySetMaxStale},
 	}
-	return &JWKSCache{jwksURL: strings.TrimRight(issuer, "/") + aauthJWKSPath, ttl: ttl, httpClient: httpClient}
+}
+
+// NewJWKSCache builds a cache for one issuer. A ttl of 0, or one above 10
+// minutes, means 10 minutes.
+func NewJWKSCache(issuer string, ttl time.Duration, httpClient *http.Client) *JWKSCache {
+	return newJWKSCache(strings.TrimRight(issuer, "/")+aauthJWKSPath, ttl, httpClient)
 }
 
 // NewJWKSCacheForCustomDomain builds a cache that reads the AAuth key set
 // from an organization's custom domain, for example "auth.acme.com", at
 // /api/v1/aauth/jwks.json. It returns a *ConfigError for a value that is
-// empty or not valid (see WithCustomDomain). A ttl of 0 means one hour.
+// empty or not valid (see WithCustomDomain). A ttl of 0, or one above 10
+// minutes, means 10 minutes.
 func NewJWKSCacheForCustomDomain(customDomain string, ttl time.Duration, httpClient *http.Client) (*JWKSCache, error) {
 	normalized, err := normalizeCustomDomain(customDomain)
 	if err != nil {
@@ -452,43 +542,20 @@ func NewJWKSCacheForCustomDomain(customDomain string, ttl time.Duration, httpCli
 	if err != nil {
 		return nil, err
 	}
-	if ttl <= 0 {
-		ttl = time.Hour
-	}
-	return &JWKSCache{jwksURL: jwksURL, ttl: ttl, httpClient: httpClient}, nil
+	return newJWKSCache(jwksURL, ttl, httpClient), nil
 }
 
-// Get returns the cached key set, fetching it when absent or stale.
+// Get returns the cached key set, fetching it when absent or stale. A failed
+// fetch is not repeated for 30 seconds.
 func (c *JWKSCache) Get(ctx context.Context) (*JWKS, error) {
-	c.mu.Lock()
-	if c.keys != nil && time.Now().Before(c.expiresAt) {
-		keys := c.keys
-		c.mu.Unlock()
-		return keys, nil
-	}
-	c.mu.Unlock()
-
-	keys, err := fetchAAuthJWKS(ctx, c.jwksURL, c.httpClient)
-	if err != nil {
-		return nil, err
-	}
-
-	c.mu.Lock()
-	c.keys = keys
-	c.expiresAt = time.Now().Add(c.ttl)
-	c.mu.Unlock()
-	return keys, nil
+	return c.get(ctx, func(ctx context.Context) (*JWKS, error) {
+		return fetchAAuthJWKS(ctx, c.jwksURL, c.httpClient)
+	})
 }
 
-// Invalidate drops the cached keys, forcing the next Get to refetch. Call
-// it when verification fails on an unknown kid — the issuer may have
-// rotated keys mid-TTL.
-func (c *JWKSCache) Invalidate() {
-	c.mu.Lock()
-	c.keys = nil
-	c.expiresAt = time.Time{}
-	c.mu.Unlock()
-}
+// Invalidate drops the cached keys, forcing the next Get to refetch. Do not
+// call it for each token with an unknown kid: anyone can send one.
+func (c *JWKSCache) Invalidate() { c.drop() }
 
 // ── Internal ──────────────────────────────────────────────────────────
 

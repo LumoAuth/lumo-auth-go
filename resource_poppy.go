@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"sort"
@@ -212,7 +211,10 @@ func (r *PoppyResource) post(ctx context.Context, route string, body map[string]
 	}
 	defer resp.Body.Close()
 
-	raw, readErr := io.ReadAll(resp.Body)
+	raw, readErr := readBody(resp.Body, maxResponseBody)
+	if errors.Is(readErr, errBodyTooLarge) {
+		return validationErrorf("the response from %s is larger than %d bytes", path, maxResponseBody)
+	}
 	if readErr != nil {
 		return newNetworkError(fmt.Sprintf("reading response from %s failed: %v", path, readErr), readErr)
 	}

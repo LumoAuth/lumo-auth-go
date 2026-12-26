@@ -213,6 +213,9 @@ func (a ClientAuth) validate(requireCredential bool) error {
 	if a.ClientAuthMethod != "" && a.ClientAuthMethod != ClientSecretBasic && a.ClientAuthMethod != ClientSecretPost {
 		return validationErrorf("ClientAuthMethod %q is not supported: use ClientSecretBasic or ClientSecretPost", a.ClientAuthMethod)
 	}
+	if err := checkClientSecret("ClientAuth.ClientSecret", a.ClientSecret); err != nil {
+		return err
+	}
 	if a.Attestation != nil {
 		attested, err := attestedClientID(*a.Attestation)
 		if err != nil {

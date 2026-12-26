@@ -71,9 +71,12 @@ func newHTTPClient(baseURL string) *httpClient {
 	}
 }
 
-// insecureTLS reconfigures the client to skip certificate validation. Local
-// development only.
+// insecureTLS makes the client skip certificate validation. Local development
+// only. It works on a copy: the *http.Client may be the caller's own, and may
+// serve other parts of the program.
 func (c *httpClient) insecureTLS() {
+	doer := *c.doer
+	c.doer = &doer
 	transport, ok := c.doer.Transport.(*http.Transport)
 	if !ok || transport == nil {
 		transport = http.DefaultTransport.(*http.Transport).Clone()
@@ -129,6 +132,28 @@ type request struct {
 	// StatusOut, when set, receives the HTTP status of the answer, for a
 	// call whose meaning depends on it (201 or 202 of approvals.create).
 	StatusOut *int
+	// MaxBody is the largest answer that is read. 0 means maxResponseBody.
+	MaxBody int64
+}
+
+// Largest answers that the SDK reads into memory, in bytes after
+// decompression.
+const (
+	maxResponseBody = 32 << 20
+	// maxMetadataBody is for discovery documents, key sets and metadata.
+	maxMetadataBody = 1 << 20
+)
+
+// errBodyTooLarge is the error of readBody for an answer above the limit.
+var errBodyTooLarge = errors.New("the answer is too large")
+
+// readBody reads an answer of at most limit bytes.
+func readBody(body io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err == nil && int64(len(data)) > limit {
+		return nil, errBodyTooLarge
+	}
+	return data, err
 }
 
 // basicCredentials are a client ID and a client secret for HTTP Basic.
@@ -226,6 +251,9 @@ func (c *httpClient) orgPath(path string) (string, error) {
 		return "", NewConfigError(
 			"org ID is required for this call — pass WithOrgID to the client or set LUMOAUTH_ORG_ID")
 	}
+	if err := checkPathParameter("orgId", c.orgID); err != nil {
+		return "", err
+	}
 	return "/orgs/" + url.PathEscape(c.orgID) + "/api/v1" + path, nil
 }
 
@@ -276,8 +304,18 @@ func (c *httpClient) doHeaders(ctx context.Context, method, pathOrURL string, re
 		*req.StatusOut = resp.StatusCode
 	}
 
-	body, readErr := io.ReadAll(resp.Body)
-	if readErr != nil {
+	limit := int64(maxResponseBody)
+	if req != nil && req.MaxBody > 0 {
+		limit = req.MaxBody
+	}
+	body, readErr := readBody(resp.Body, limit)
+	switch {
+	case errors.Is(readErr, errBodyTooLarge):
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return resp.Header, validationErrorf("the response from %s is larger than %d bytes", pathOrURL, limit)
+		}
+		body = nil // the status alone says what happened
+	case readErr != nil:
 		return resp.Header, newNetworkError(
 			fmt.Sprintf("reading response from %s failed: %v", pathOrURL, readErr), readErr)
 	}
@@ -383,6 +421,16 @@ func (c *httpClient) doRaw(ctx context.Context, method, pathOrURL string, req *r
 	}
 	if err := refuseAgentAPIKeyMisuse(httpReq, req, own); err != nil {
 		return nil, err
+	}
+	for name, values := range httpReq.Header {
+		if !credentialHeader(name) {
+			continue
+		}
+		for _, value := range values {
+			if err := checkCredential("the credential in the "+name+" header", value); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	resp, err := c.redirectGuarded(req.NoRedirect).Do(httpReq)
@@ -541,13 +589,11 @@ func (c *httpClient) injectCredentials(ctx context.Context, httpReq *http.Reques
 		return nil
 	}
 	if c.tokenProvider != nil {
-		token, err := c.tokenProvider(ctx)
+		token, err := c.bearerToken(ctx)
 		if err != nil {
 			return err
 		}
-		if token != "" {
-			return c.presentToken(httpReq, token)
-		}
+		return c.presentToken(httpReq, token)
 	}
 	if c.apiKey != "" {
 		// API keys travel in X-API-Key, leaving Authorization free for
@@ -678,8 +724,10 @@ func parseRetryAfter(value string) time.Duration {
 	return 0
 }
 
-// bearerToken resolves the current bearer token, if the client has a
-// provider. Used by flows that must present the token in a request body.
+// bearerToken resolves the current bearer token, or "" when the client has
+// no provider. A provider that returns no token is an error: the request
+// must not go out with another credential of the client, such as an API key
+// of the environment.
 func (c *httpClient) bearerToken(ctx context.Context) (string, error) {
 	if c.agentAPIKey != "" {
 		return "", errNoAccessTokenWithAPIKey()
@@ -687,5 +735,12 @@ func (c *httpClient) bearerToken(ctx context.Context) (string, error) {
 	if c.tokenProvider == nil {
 		return "", nil
 	}
-	return c.tokenProvider(ctx)
+	token, err := c.tokenProvider(ctx)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(token) == "" {
+		return "", NewValidationError("the access token of this request is empty, so nothing was sent")
+	}
+	return token, checkCredential("the access token", token)
 }

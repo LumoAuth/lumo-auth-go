@@ -1,6 +1,9 @@
 package lumoauth
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
 // PermissionsResource covers RBAC permission checks for the authenticated
 // principal: single checks, bulk checks, logical combinations, and listing.
@@ -23,11 +26,39 @@ type CheckOptions struct {
 	// Asking about someone other than yourself needs the authz:check scope
 	// (on the API key or the access token).
 	// Without it the server answers 403 INSUFFICIENT_PERMISSIONS; an unknown
-	// ID gets 404 SUBJECT_NOT_FOUND. Leave it empty to check the caller.
+	// ID gets 404 SUBJECT_NOT_FOUND. Leave it empty to check the caller. When
+	// the ID comes from a variable that could be empty, build the options with
+	// CheckOptionsForUser: it returns an error in place of a check about the
+	// caller.
 	UserID string
 	// AgentID asks about an agent (its agt_… ID) instead of the caller, with
 	// the same authz:check rule as UserID. Set at most one of the two.
 	AgentID string
+}
+
+// CheckOptionsForUser are the options of a check about one user. An empty or
+// blank ID is a *ValidationError. With the field CheckOptions.UserID an empty
+// ID asks about the caller, which is the application for an API key.
+//
+//	opts, err := lumoauth.CheckOptionsForUser(session.UserID)
+//	if err != nil {
+//	    return err
+//	}
+//	ok, err := client.Permissions.Check(ctx, "document.edit", opts)
+func CheckOptionsForUser(userID string) (*CheckOptions, error) {
+	if strings.TrimSpace(userID) == "" {
+		return nil, NewValidationError("the user ID of the check is empty")
+	}
+	return &CheckOptions{UserID: userID}, nil
+}
+
+// CheckOptionsForAgent is CheckOptionsForUser for a check about one agent
+// (its agt_… ID).
+func CheckOptionsForAgent(agentID string) (*CheckOptions, error) {
+	if strings.TrimSpace(agentID) == "" {
+		return nil, NewValidationError("the agent ID of the check is empty")
+	}
+	return &CheckOptions{AgentID: agentID}, nil
 }
 
 // Check reports whether the principal holds a permission.
@@ -166,6 +197,8 @@ func checkBody(opts *CheckOptions) (map[string]any, error) {
 		body["context"] = context
 	}
 	switch {
+	case (opts.UserID != "" && strings.TrimSpace(opts.UserID) == "") || (opts.AgentID != "" && strings.TrimSpace(opts.AgentID) == ""):
+		return nil, NewValidationError("CheckOptions.UserID or CheckOptions.AgentID holds only white space")
 	case opts.UserID != "" && opts.AgentID != "":
 		return nil, NewValidationError("set CheckOptions.UserID or CheckOptions.AgentID, not both")
 	case opts.UserID != "":

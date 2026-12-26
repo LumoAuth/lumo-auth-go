@@ -487,8 +487,9 @@ func dpopReplayTTL(maxAge time.Duration) time.Duration {
 // (RSA and EC families only — HMAC and none are refused, and the algorithm
 // must match the published key); `iss`; the signature; `exp` and `nbf`;
 // `aud` contains Resource; `token_use` is not "test"; for a token with
-// cnf.jkt, the DPoP proof: scheme, signature, htm/htu, iat within 60
-// seconds, ath, key thumbprint and jti replay; and RequiredScopes.
+// cnf.jkt, the DPoP proof: scheme, key thumbprint, signature, htm/htu, iat
+// within 60 seconds, ath and jti replay; and RequiredScopes. A token whose
+// cnf has no jkt is refused.
 //
 // The check is local. It never asks UserInfo or another endpoint whether a
 // token is valid, and a token that is not a JWT is refused.
@@ -603,6 +604,12 @@ func VerifyAccessToken(ctx context.Context, token string, opts AccessTokenVerify
 		return nil, rejectToken(TokenRejectedMalformed, "the token has no sub claim")
 	}
 
+	if _, bound := claimsMap["cnf"]; bound && !claims.IsDPoPBound() {
+		// Bound in a way that is not checked here (a client certificate, for
+		// example). It is never a plain bearer token.
+		return nil, rejectToken(TokenRejectedDPoPBinding,
+			"the token is bound to a key, and its cnf claim has no jkt that this SDK can check")
+	}
 	if !claims.IsDPoPBound() {
 		if opts.RequireDPoP {
 			return nil, rejectToken(TokenRejectedDPoPRequired,
@@ -704,7 +711,7 @@ func accessTokenKey(ctx context.Context, kid, discoveryURL, issuer string, opts 
 		return jwk, nil
 	}
 	// The issuer may have rotated keys since the last fetch.
-	if keys, err = cache.refetchForUnknownKid(); err != nil {
+	if keys, err = cache.refetchForUnknownKid(ctx); err != nil {
 		return nil, err
 	}
 	if jwk, found := keys.Find(kid); found {
@@ -762,6 +769,17 @@ func verifyDPoPBinding(token, jkt string, opts AccessTokenVerifyOptions, now tim
 	if jwk.Alg != "" && jwk.Alg != alg {
 		return rejectToken(TokenRejectedDPoPProof, "the DPoP proof jwk declares a different alg")
 	}
+
+	// The key in the proof must be the key the token is bound to. Checked
+	// before the signature: the sender chooses the key, so nothing is computed
+	// with it until it is known to be the right one.
+	thumbprint, err := jwk.Thumbprint()
+	if err != nil {
+		return rejectToken(TokenRejectedDPoPProof, err.Error())
+	}
+	if subtle.ConstantTimeCompare([]byte(thumbprint), []byte(jkt)) != 1 {
+		return rejectToken(TokenRejectedDPoPBinding, "the DPoP proof key does not match the token's cnf.jkt")
+	}
 	publicKey, err := jwk.PublicKey()
 	if err != nil {
 		return rejectToken(TokenRejectedDPoPProof, "invalid DPoP proof jwk: "+err.Error())
@@ -772,17 +790,6 @@ func verifyDPoPBinding(token, jkt string, opts AccessTokenVerifyOptions, now tim
 	}
 	if !verifyJWS(alg, []byte(parts[0]+"."+parts[1]), signature, publicKey) {
 		return rejectToken(TokenRejectedDPoPProof, "DPoP proof signature verification failed")
-	}
-
-	// The key in the proof must be the key the token is bound to. Checked
-	// right after the signature so no later claim is read from a proof
-	// signed by the wrong key.
-	thumbprint, err := jwk.Thumbprint()
-	if err != nil {
-		return rejectToken(TokenRejectedDPoPProof, err.Error())
-	}
-	if subtle.ConstantTimeCompare([]byte(thumbprint), []byte(jkt)) != 1 {
-		return rejectToken(TokenRejectedDPoPBinding, "the DPoP proof key does not match the token's cnf.jkt")
 	}
 
 	claims, err := decodeJWTSegment(parts[1])
@@ -957,7 +964,7 @@ func fetchAccessTokenJWKS(ctx context.Context, issuer, discoveryURL string, http
 		Issuer  string `json:"issuer"`
 		JWKSURI string `json:"jwks_uri"`
 	}
-	if err := transport.do(ctx, http.MethodGet, discoveryURL, &request{NoAuth: true}, &discovery); err != nil {
+	if err := transport.do(ctx, http.MethodGet, discoveryURL, &request{NoAuth: true, MaxBody: maxMetadataBody}, &discovery); err != nil {
 		return nil, err
 	}
 	if discovery.JWKSURI == "" {
@@ -970,7 +977,7 @@ func fetchAccessTokenJWKS(ctx context.Context, issuer, discoveryURL string, http
 	}
 
 	var jwks JWKS
-	if err := transport.do(ctx, http.MethodGet, discovery.JWKSURI, &request{NoAuth: true}, &jwks); err != nil {
+	if err := transport.do(ctx, http.MethodGet, discovery.JWKSURI, &request{NoAuth: true, MaxBody: maxMetadataBody}, &jwks); err != nil {
 		return nil, err
 	}
 	if len(jwks.Keys) == 0 {
@@ -989,28 +996,20 @@ func sameOrigin(a, b string) bool {
 }
 
 // AccessTokenKeyCache caches an organization's token-signing keys for a
-// TTL. Build one with NewAccessTokenKeyCache and pass it as
-// AccessTokenVerifyOptions.KeyCache, or let VerifyAccessToken use its
-// process-wide cache.
+// TTL of at most 10 minutes. While the keys cannot be read again, the last
+// ones stay usable until one hour after they were fetched. Build one with
+// NewAccessTokenKeyCache and pass it as AccessTokenVerifyOptions.KeyCache, or
+// let VerifyAccessToken use its process-wide cache.
 type AccessTokenKeyCache struct {
 	issuer       string
 	discoveryURL string
-	ttl          time.Duration
 	httpClient   *http.Client
 
-	mu        sync.Mutex
-	keys      *JWKS
-	expiresAt time.Time
-
-	// The last refetch for an unknown kid. refetchMu is held while it runs,
-	// so that concurrent requests share one fetch.
-	refetchMu  sync.Mutex
-	refetchAt  time.Time
-	refetchErr error
+	fetchCache[*JWKS]
 }
 
-// NewAccessTokenKeyCache builds a cache for one issuer. A ttl of 0 means
-// one hour.
+// NewAccessTokenKeyCache builds a cache for one issuer. A ttl of 0, or one
+// above 10 minutes, means 10 minutes.
 func NewAccessTokenKeyCache(issuer string, ttl time.Duration, httpClient *http.Client) *AccessTokenKeyCache {
 	issuer = strings.TrimRight(issuer, "/")
 	return newAccessTokenKeyCache(issuer, issuer+openIDConfigurationPath, ttl, httpClient)
@@ -1019,7 +1018,8 @@ func NewAccessTokenKeyCache(issuer string, ttl time.Duration, httpClient *http.C
 // NewAccessTokenKeyCacheForCustomDomain builds a cache for an organization
 // on its custom domain, for example "auth.acme.com". The issuer is the bare
 // domain. It returns a *ConfigError for a value that is empty or not valid
-// (see WithCustomDomain). A ttl of 0 means one hour.
+// (see WithCustomDomain). A ttl of 0, or one above 10 minutes, means 10
+// minutes.
 func NewAccessTokenKeyCacheForCustomDomain(customDomain string, ttl time.Duration, httpClient *http.Client) (*AccessTokenKeyCache, error) {
 	normalized, err := normalizeCustomDomain(customDomain)
 	if err != nil {
@@ -1032,69 +1032,28 @@ func NewAccessTokenKeyCacheForCustomDomain(customDomain string, ttl time.Duratio
 }
 
 func newAccessTokenKeyCache(issuer, discoveryURL string, ttl time.Duration, httpClient *http.Client) *AccessTokenKeyCache {
-	if ttl <= 0 {
-		ttl = time.Hour
+	return &AccessTokenKeyCache{
+		issuer: issuer, discoveryURL: discoveryURL, httpClient: httpClient,
+		fetchCache: fetchCache[*JWKS]{maxAge: keySetTTL(ttl), maxStale: keySetMaxStale},
 	}
-	return &AccessTokenKeyCache{issuer: issuer, discoveryURL: discoveryURL, ttl: ttl, httpClient: httpClient}
 }
 
-// Get returns the cached key set, fetching it when absent or stale.
-func (c *AccessTokenKeyCache) Get(ctx context.Context) (*JWKS, error) {
-	c.mu.Lock()
-	if c.keys != nil && time.Now().Before(c.expiresAt) {
-		keys := c.keys
-		c.mu.Unlock()
-		return keys, nil
-	}
-	c.mu.Unlock()
-
-	keys, err := fetchAccessTokenJWKS(ctx, c.issuer, c.discoveryURL, c.httpClient)
-	if err != nil {
-		return nil, err
-	}
-
-	c.store(keys)
-	return keys, nil
+func (c *AccessTokenKeyCache) fetch(ctx context.Context) (*JWKS, error) {
+	return fetchAccessTokenJWKS(ctx, c.issuer, c.discoveryURL, c.httpClient)
 }
 
-func (c *AccessTokenKeyCache) store(keys *JWKS) {
-	c.mu.Lock()
-	c.keys = keys
-	c.expiresAt = time.Now().Add(c.ttl)
-	c.mu.Unlock()
-}
+// Get returns the cached key set, fetching it when absent or stale. A failed
+// fetch is not repeated for 30 seconds.
+func (c *AccessTokenKeyCache) Get(ctx context.Context) (*JWKS, error) { return c.get(ctx, c.fetch) }
 
 // refetchForUnknownKid fetches the key set again, because a token names a
-// kid that the cached set does not have. Anyone can send such a token, so:
-//   - it fetches at most once per unknownKidRefetchInterval, and gives the
-//     outcome of the last fetch in between;
-//   - a failed fetch keeps the cached keys, which still verify other tokens;
-//   - the fetch does not end with the request that caused it.
-func (c *AccessTokenKeyCache) refetchForUnknownKid() (*JWKS, error) {
-	c.refetchMu.Lock()
-	defer c.refetchMu.Unlock()
-	if c.refetchAt.IsZero() || time.Since(c.refetchAt) >= unknownKidRefetchInterval {
-		ctx, cancel := context.WithTimeout(context.Background(), unknownKidRefetchTimeout)
-		defer cancel()
-		keys, err := fetchAccessTokenJWKS(ctx, c.issuer, c.discoveryURL, c.httpClient)
-		if err == nil {
-			c.store(keys)
-		}
-		c.refetchAt, c.refetchErr = time.Now(), err
-	}
-	if c.refetchErr != nil {
-		return nil, c.refetchErr
-	}
-	return c.Get(context.Background())
+// kid that the cached set does not have; see fetchCache.refetch.
+func (c *AccessTokenKeyCache) refetchForUnknownKid(ctx context.Context) (*JWKS, error) {
+	return c.refetch(ctx, c.fetch)
 }
 
 // Invalidate drops the cached keys, forcing the next Get to refetch.
-func (c *AccessTokenKeyCache) Invalidate() {
-	c.mu.Lock()
-	c.keys = nil
-	c.expiresAt = time.Time{}
-	c.mu.Unlock()
-}
+func (c *AccessTokenKeyCache) Invalidate() { c.drop() }
 
 var (
 	sharedKeyCachesMu sync.Mutex

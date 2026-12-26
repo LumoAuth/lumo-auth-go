@@ -76,7 +76,10 @@ type clientConfig struct {
 	customDomain string
 	// configErr is a configuration error that the constructor could not
 	// return. Every request and every address of the client returns it.
-	configErr     error
+	configErr error
+	// optionErr is the error of an option that got a value it cannot use.
+	// New returns it.
+	optionErr     error
 	orgID         string
 	apiKey        string
 	tokenProvider TokenProvider
@@ -127,20 +130,34 @@ func WithCustomDomain(domain string) Option {
 }
 
 // WithAPIKey authenticates with a tenant API key, sent as X-API-Key.
-// Defaults to $LUMOAUTH_API_KEY.
+// Defaults to $LUMOAUTH_API_KEY. An empty value means that the client has no
+// API key; the environment is then not read.
 func WithAPIKey(apiKey string) Option {
 	return func(c *clientConfig) { c.apiKey = apiKey }
 }
 
 // WithAccessToken authenticates with a fixed bearer token. For tokens that
-// expire, prefer WithTokenProvider so the SDK can pick up refreshes.
+// expire, prefer WithTokenProvider so the SDK can pick up refreshes. An empty
+// token is a *ConfigError from New: the client never uses another credential
+// in its place.
 func WithAccessToken(token string) Option {
-	return WithTokenProvider(func(context.Context) (string, error) { return token, nil })
+	return func(c *clientConfig) {
+		if strings.TrimSpace(token) == "" {
+			c.optionErr = NewConfigError("WithAccessToken got an empty token")
+			return
+		}
+		if err := checkCredential("the token of WithAccessToken", token); err != nil {
+			c.optionErr = err
+			return
+		}
+		c.tokenProvider = func(context.Context) (string, error) { return token, nil }
+	}
 }
 
 // WithTokenProvider authenticates with a bearer token resolved per request,
-// which lets the caller refresh transparently. A provider that returns a
-// token takes precedence over an API key.
+// which lets the caller refresh transparently. A provider takes precedence
+// over an API key. When it returns an empty token, the request fails with a
+// *ValidationError and is not sent: the API key does not take its place.
 func WithTokenProvider(provider TokenProvider) Option {
 	return func(c *clientConfig) { c.tokenProvider = provider }
 }
@@ -241,6 +258,12 @@ func New(opts ...Option) (*Client, error) {
 	for _, opt := range opts {
 		opt(cfg)
 	}
+	if cfg.optionErr != nil {
+		return nil, cfg.optionErr
+	}
+	if err := checkCredential("the API key", cfg.apiKey); err != nil {
+		return nil, err
+	}
 	if cfg.baseURL == "" {
 		cfg.baseURL = DefaultBaseURL
 	}
@@ -259,6 +282,9 @@ func New(opts ...Option) (*Client, error) {
 	if (cfg.clientID == "") != (cfg.clientSecret == "") {
 		return nil, NewConfigError(
 			"WithClientCredentials needs both values: the client ID and the client secret")
+	}
+	if err := checkClientSecret("the client secret", cfg.clientSecret); err != nil {
+		return nil, err
 	}
 	if cfg.apiKey == "" && cfg.tokenProvider == nil && cfg.clientID == "" && !cfg.credentialOptional {
 		return nil, NewConfigError(
@@ -399,7 +425,9 @@ type APIConfig struct {
 	// DefaultHeader holds exactly one credential header — X-API-Key or
 	// Authorization — never both.
 	DefaultHeader map[string]string
-	// HTTPClient is this client's underlying *http.Client.
+	// HTTPClient is a copy of this client's *http.Client. It does not follow
+	// a redirect to another origin with the credential or with a body: the
+	// 3xx answer comes back instead.
 	HTTPClient *http.Client
 }
 
@@ -427,8 +455,8 @@ type APIConfig struct {
 //
 // On a custom domain BaseURL is the domain. The generated client puts
 // /orgs/{orgId} in every path, and a custom domain answers 404 for those.
-// When the client has an organization ID (WithOrgID), HTTPClient is a copy
-// whose transport removes the segment of that organization from requests
+// When the client has an organization ID (WithOrgID), the transport of
+// HTTPClient removes the segment of that organization from requests
 // to the custom domain, so pass the same ID to the generated client's
 // calls. Without an organization ID the generated client cannot reach a
 // custom domain.

@@ -139,18 +139,19 @@ func (t *ownOrgTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // generatedClientHTTP is the *http.Client that APIConfig hands to the
-// generated OpenAPI client. On a custom domain with a known organization
-// ID it is a copy whose transport removes that organization's /orgs/…
-// segment; otherwise it is the client's own.
+// generated OpenAPI client: a copy of the client's own with the redirect rule
+// of redirectGuarded, because the generated client puts the credential on
+// each request itself. On a custom domain with a known organization ID its
+// transport also removes that organization's /orgs/… segment.
 func (c *httpClient) generatedClientHTTP() *http.Client {
+	guarded := c.redirectGuarded(false)
 	if c.customDomain == "" || c.orgID == "" {
-		return c.doer
+		return guarded
 	}
 	origin, err := url.Parse(c.customDomain)
 	if err != nil {
-		return c.doer
+		return guarded
 	}
-	wrapped := *c.doer
-	wrapped.Transport = &ownOrgTransport{base: c.doer.Transport, origin: origin, client: c}
-	return &wrapped
+	guarded.Transport = &ownOrgTransport{base: guarded.Transport, origin: origin, client: c}
+	return guarded
 }

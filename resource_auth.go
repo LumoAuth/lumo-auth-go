@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 )
 
@@ -549,6 +550,9 @@ func applyClientAuth(form url.Values, auth clientAuth) (*basicCredentials, error
 	if auth.secret != "" && auth.assertion != "" {
 		return nil, NewValidationError("set ClientSecret or ClientAssertion, not both: a client authenticates with one method")
 	}
+	if err := checkClientSecret("the client secret", auth.secret); err != nil {
+		return nil, err
+	}
 	if auth.assertion != "" {
 		if auth.method != "" {
 			return nil, NewValidationError("ClientAuthMethod applies to a ClientSecret, not to a ClientAssertion")
@@ -682,8 +686,12 @@ func (r *AuthResource) EndSessionURL(params EndSessionURLParams) (string, error)
 }
 
 // UserInfo fetches the OIDC UserInfo claims. Pass an empty accessToken to
-// use the client's own credentials.
+// use the client's own credentials. For the token of a person, use
+// UserInfoForToken, which refuses an empty one.
 func (r *AuthResource) UserInfo(ctx context.Context, accessToken string) (*UserInfo, error) {
+	if accessToken != "" && strings.TrimSpace(accessToken) == "" {
+		return nil, NewValidationError("the access token holds only white space")
+	}
 	req := &request{}
 	if accessToken != "" {
 		req.Headers = map[string]string{"Authorization": "Bearer " + accessToken}
@@ -693,6 +701,15 @@ func (r *AuthResource) UserInfo(ctx context.Context, accessToken string) (*UserI
 		return nil, err
 	}
 	return &info, nil
+}
+
+// UserInfoForToken is UserInfo for one access token. An empty or blank token
+// is a *ValidationError, never a question about the client itself.
+func (r *AuthResource) UserInfoForToken(ctx context.Context, accessToken string) (*UserInfo, error) {
+	if strings.TrimSpace(accessToken) == "" {
+		return nil, NewValidationError("an access token is required")
+	}
+	return r.UserInfo(ctx, accessToken)
 }
 
 // tokenRequest posts to the token endpoint. Token endpoints authenticate

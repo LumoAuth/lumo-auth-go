@@ -179,7 +179,20 @@ func jwkFromPublicKey(key crypto.PublicKey) (JWK, error) {
 	}
 }
 
+// Sizes of the RSA keys that signatures are verified with.
+const (
+	minRSAKeyBits = 2048
+	maxRSAKeyBits = 8192
+	// maxRSAModulusChars leaves room for padding and a leading zero byte.
+	maxRSAModulusChars = maxRSAKeyBits/6 + 16
+)
+
+func errRSAKeySize() error {
+	return validationErrorf("an RSA key must have %d to %d bits", minRSAKeyBits, maxRSAKeyBits)
+}
+
 // PublicKey converts a JWK into a Go public key for signature verification.
+// An RSA key outside 2048 to 8192 bits is refused.
 func (j *JWK) PublicKey() (crypto.PublicKey, error) {
 	switch j.Kty {
 	case "OKP":
@@ -197,6 +210,11 @@ func (j *JWK) PublicKey() (crypto.PublicKey, error) {
 		return ed25519.PublicKey(raw), nil
 
 	case "RSA":
+		// Checked on the text first: a larger key costs much time to use, and
+		// the sender of a proof chooses its key.
+		if len(j.N) > maxRSAModulusChars {
+			return nil, errRSAKeySize()
+		}
 		modulus, err := b64urlDecode(j.N)
 		if err != nil {
 			return nil, NewValidationError("could not decode the JWK n parameter: " + err.Error())
@@ -205,10 +223,14 @@ func (j *JWK) PublicKey() (crypto.PublicKey, error) {
 		if err != nil {
 			return nil, NewValidationError("could not decode the JWK e parameter: " + err.Error())
 		}
-		return &rsa.PublicKey{
-			N: new(big.Int).SetBytes(modulus),
-			E: int(new(big.Int).SetBytes(exponent).Int64()),
-		}, nil
+		n, e := new(big.Int).SetBytes(modulus), new(big.Int).SetBytes(exponent)
+		if n.BitLen() < minRSAKeyBits || n.BitLen() > maxRSAKeyBits {
+			return nil, errRSAKeySize()
+		}
+		if e.BitLen() < 2 || e.BitLen() > 31 {
+			return nil, NewValidationError("the exponent of the RSA key is not usable")
+		}
+		return &rsa.PublicKey{N: n, E: int(e.Int64())}, nil
 
 	case "EC":
 		curve, err := curveFromName(j.Crv)

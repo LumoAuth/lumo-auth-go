@@ -268,6 +268,9 @@ func newAgent(cfg AgentConfig, enrolledOnly bool) (*Agent, error) {
 		}
 	}
 
+	if err := checkClientSecret("the agent's client secret", agent.clientSecret); err != nil {
+		return nil, err
+	}
 	if agent.apiKey != "" {
 		// The value is never shown: it may be a secret of another kind.
 		if !agentAPIKeyPattern.MatchString(agent.apiKey) {

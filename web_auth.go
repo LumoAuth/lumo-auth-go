@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -134,9 +135,12 @@ type WebConfig struct {
 	// store (gorilla's FilesystemStore, a Redis store) that keeps only an
 	// ID in the cookie. The session is named CookieName. With a Store,
 	// SessionSecret, CookieSecure and SessionMaxAge are not used: the store
-	// has its own keys and cookie options. Nil means the default store: an
-	// encrypted, signed cookie that is split over several cookies when the
-	// session does not fit in one.
+	// has its own keys and cookie options. At each sign-in the session gets a
+	// new ID, and the entry of the old one is deleted: the store must delete
+	// an entry that is saved with a negative Options.MaxAge, and create an ID
+	// for a session without one, as every gorilla store does. Nil means
+	// the default store: an encrypted, signed cookie that is split over
+	// several cookies when the session does not fit in one.
 	Store sessions.Store
 }
 
@@ -212,6 +216,9 @@ func NewWebAuth(cfg WebConfig) (*WebAuth, error) {
 	}
 	if cfg.SessionSecret == "" && cfg.Store == nil {
 		return nil, NewConfigError("SessionSecret is required (use at least 32 random bytes), unless Store is set")
+	}
+	if err := checkClientSecret("ClientSecret", cfg.ClientSecret); err != nil {
+		return nil, err
 	}
 	if cfg.ClientAuth != nil {
 		auth := *cfg.ClientAuth
@@ -335,15 +342,14 @@ func (w *WebAuth) ClientForRequest(req *http.Request) (*Client, error) {
 
 	accessToken := tokens.AccessToken
 	return newClient(&clientConfig{
-		baseURL:            w.cfg.BaseURL,
-		customDomain:       w.cfg.CustomDomain,
-		orgID:              w.cfg.Organization,
-		tokenProvider:      func(context.Context) (string, error) { return accessToken, nil },
-		httpClient:         w.cfg.HTTPClient,
-		skipCertValidation: w.cfg.SkipCertValidation,
-		userAgent:          userAgent(),
-		dpop:               w.cfg.DPoP,
-		traceparentFunc:    w.cfg.TraceparentFunc,
+		baseURL:         w.cfg.BaseURL,
+		customDomain:    w.cfg.CustomDomain,
+		orgID:           w.cfg.Organization,
+		tokenProvider:   func(context.Context) (string, error) { return accessToken, nil },
+		httpClient:      w.client.http.doer, // with SkipCertValidation applied
+		userAgent:       userAgent(),
+		dpop:            w.cfg.DPoP,
+		traceparentFunc: w.cfg.TraceparentFunc,
 	}), nil
 }
 
@@ -575,7 +581,7 @@ func (w *WebAuth) handleCallback(rw http.ResponseWriter, req *http.Request) {
 	delete(session.Values, sessionKeyFlow)
 	session.Values[sessionKeyUser] = mustEncode(userFromInfo(info))
 	session.Values[sessionKeyTokens] = mustEncode(tokensFromResponse(token))
-	if err := session.Save(req, rw); err != nil {
+	if err := w.saveUnderNewID(rw, req, session); err != nil {
 		http.Error(rw, "could not save the session: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -918,6 +924,55 @@ func (w *WebAuth) session(req *http.Request) *sessions.Session {
 	session, _ := w.store.Get(req, w.cfg.CookieName)
 	return session
 }
+
+// saveUnderNewID saves the session of a person who has just signed in. A
+// server-side store finds the session by an ID in the cookie, and that ID
+// existed before the sign-in: another person could know it. So the entry is
+// deleted and the session is saved under an ID that the store creates now. A
+// store without IDs keeps the whole session in the cookie, which every save
+// replaces.
+func (w *WebAuth) saveUnderNewID(rw http.ResponseWriter, req *http.Request, session *sessions.Session) error {
+	oldID := session.ID
+	if oldID == "" {
+		return session.Save(req, rw)
+	}
+
+	// Every gorilla store deletes the entry of a session with a negative
+	// MaxAge. The cookie that it sets then is not for the browser.
+	old := *session
+	old.Options = &sessions.Options{Path: "/"}
+	if session.Options != nil {
+		*old.Options = *session.Options
+	}
+	old.Options.MaxAge = -1
+	if err := old.Save(req, discardedResponse{}); err != nil {
+		return fmt.Errorf("the session from before the sign-in could not be deleted: %w", err)
+	}
+
+	// A request without cookies gives a new session. Some stores set its ID
+	// in New, most of them in Save.
+	blank := req.Clone(context.Background())
+	blank.Header = http.Header{}
+	fresh, err := w.store.New(blank, w.cfg.CookieName)
+	if fresh == nil {
+		return fmt.Errorf("the session store created no new session: %w", err)
+	}
+	session.ID, session.IsNew = fresh.ID, true
+	if err := session.Save(req, rw); err != nil {
+		return err
+	}
+	if session.ID == "" || session.ID == oldID {
+		return errors.New("the session store gave the session no new ID after the sign-in")
+	}
+	return nil
+}
+
+// discardedResponse is a ResponseWriter that keeps nothing.
+type discardedResponse struct{}
+
+func (discardedResponse) Header() http.Header         { return http.Header{} }
+func (discardedResponse) Write(p []byte) (int, error) { return len(p), nil }
+func (discardedResponse) WriteHeader(int)             {}
 
 // flowState is the per-login state carried across the redirect.
 type flowState struct {

@@ -83,7 +83,8 @@ var ErrDelegationNotRevoked = errors.New("lumoauth: the delegation was forgotten
 //	url, err := chain.ConsentURL("session-1", []string{"documents:read"}, "")
 //	// … the person signs in, your callback receives `code` …
 //	err = chain.HandleConsentCallback(ctx, "session-1", code)
-//	resp, err := chain.DoRaw(ctx, "session-1", "GET", "https://api.example.com/documents", nil)
+//	resp, err := chain.DoRaw(ctx, "session-1", "GET", "https://api.example.com/documents", nil,
+//	    lumoauth.WithAllowedOrigins("https://api.example.com"))
 //
 // A DelegationChain is safe for concurrent use.
 type DelegationChain struct {
@@ -105,6 +106,8 @@ type DelegationChain struct {
 	delegatedTokens  map[string]string
 	consents         map[string]*pendingConsent
 	defaultScopeList []string
+	// lastGrant numbers the grants; see userTokens.grant.
+	lastGrant uint64
 }
 
 // userTokens holds one user's consent tokens for a session.
@@ -113,6 +116,11 @@ type userTokens struct {
 	refreshToken string
 	expiresAt    time.Time
 	scopes       []string
+	// grant is the number of the registration that the tokens belong to. It
+	// stays through a refresh. A new registration of the session ID gets
+	// another one, so a request that began before a Revoke, a Forget or a new
+	// person finds that its result no longer belongs to the session.
+	grant uint64
 }
 
 // pendingConsent is a consent URL that was handed out and not redeemed yet.
@@ -144,6 +152,9 @@ func NewDelegationChainForApplication(agent TokenSource, app DelegationApplicati
 	redirect, err := url.Parse(app.RedirectURI)
 	if err != nil || !redirect.IsAbs() || redirect.Host == "" || redirect.Fragment != "" {
 		return nil, NewConfigError("DelegationApplication.RedirectURI must be an absolute URL that is registered on the application")
+	}
+	if err := checkClientSecret("DelegationApplication.ClientSecret", app.ClientSecret); err != nil {
+		return nil, err
 	}
 	chain := newDelegationChain(agent)
 	chain.app = &app
@@ -337,11 +348,18 @@ func (c *DelegationChain) HandleConsentCallback(ctx context.Context, sessionID, 
 		return err
 	}
 
+	c.register(sessionID, newUserTokens(token))
+	return nil
+}
+
+// register makes tokens the state of a session, as a new grant.
+func (c *DelegationChain) register(sessionID string, tokens *userTokens) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.userTokens[sessionID] = newUserTokens(token)
+	c.lastGrant++
+	tokens.grant = c.lastGrant
+	c.userTokens[sessionID] = tokens
 	delete(c.delegatedTokens, sessionID)
-	return nil
 }
 
 // SetUserTokens registers the person's tokens that your application got
@@ -356,10 +374,7 @@ func (c *DelegationChain) SetUserTokens(sessionID string, tokens *TokenResponse)
 	if tokens == nil || tokens.AccessToken == "" {
 		return NewValidationError("an access token is required")
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.userTokens[sessionID] = newUserTokens(tokens)
-	delete(c.delegatedTokens, sessionID)
+	c.register(sessionID, newUserTokens(tokens))
 	return nil
 }
 
@@ -375,10 +390,7 @@ func (c *DelegationChain) SetUserToken(sessionID, accessToken string) error {
 	if accessToken == "" {
 		return NewValidationError("an access token is required")
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.userTokens[sessionID] = &userTokens{accessToken: accessToken}
-	delete(c.delegatedTokens, sessionID)
+	c.register(sessionID, &userTokens{accessToken: accessToken})
 	return nil
 }
 
@@ -388,6 +400,9 @@ func (c *DelegationChain) SetUserToken(sessionID, accessToken string) error {
 // token (subject) with the agent's (actor). The result is cached; scopes
 // may only narrow what the user consented to. The token is bound to this
 // agent; use ExchangeForResource to bind it to the API it will be sent to.
+//
+// When the session is revoked, forgotten or registered again during the
+// exchange, Exchange returns a *ConfigError and keeps no token.
 func (c *DelegationChain) Exchange(ctx context.Context, sessionID string, scopes ...string) (string, error) {
 	return c.ExchangeForResource(ctx, sessionID, "", scopes...)
 }
@@ -413,9 +428,18 @@ func (c *DelegationChain) ExchangeForResource(ctx context.Context, sessionID, re
 	}
 
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if current := c.userTokens[sessionID]; current == nil || current.grant != user.grant {
+		return "", sessionChanged(sessionID)
+	}
 	c.delegatedTokens[sessionID] = response.AccessToken
-	c.mu.Unlock()
 	return response.AccessToken, nil
+}
+
+// sessionChanged is the error of a request whose session was revoked,
+// forgotten or given to another person before LumoAuth answered.
+func sessionChanged(sessionID string) error {
+	return configErrorf("session %q was revoked, forgotten or registered again during the request, so its token is not used", sessionID)
 }
 
 // DelegatedToken returns the cached delegated token for a session,
@@ -434,7 +458,14 @@ func (c *DelegationChain) DelegatedToken(ctx context.Context, sessionID string) 
 
 // Do makes a request with a session's delegated token, exchanging for one
 // first if needed, and decodes the JSON response into out (nil to discard).
-func (c *DelegationChain) Do(ctx context.Context, sessionID, method, path string, body, out any) error {
+//
+// path is a path of LumoAuth or a full URL. The delegated token goes to
+// LumoAuth only, unless WithAllowedOrigins lists the origin of the API. A URL
+// with another origin is a *ValidationError, and nothing is sent.
+func (c *DelegationChain) Do(ctx context.Context, sessionID, method, path string, body, out any, opts ...DelegatedRequestOption) error {
+	if err := c.checkDestination(path, opts); err != nil {
+		return err
+	}
 	ctx = c.client.http.traceContext(ctx)
 	token, err := c.DelegatedToken(ctx, sessionID)
 	if err != nil {
@@ -448,7 +479,10 @@ func (c *DelegationChain) Do(ctx context.Context, sessionID, method, path string
 
 // DoRaw is Do without response handling: the caller owns the
 // *http.Response and must close its body.
-func (c *DelegationChain) DoRaw(ctx context.Context, sessionID, method, path string, body any) (*http.Response, error) {
+func (c *DelegationChain) DoRaw(ctx context.Context, sessionID, method, path string, body any, opts ...DelegatedRequestOption) (*http.Response, error) {
+	if err := c.checkDestination(path, opts); err != nil {
+		return nil, err
+	}
 	ctx = c.client.http.traceContext(ctx)
 	token, err := c.DelegatedToken(ctx, sessionID)
 	if err != nil {
@@ -458,6 +492,14 @@ func (c *DelegationChain) DoRaw(ctx context.Context, sessionID, method, path str
 		JSON:    body,
 		Headers: map[string]string{"Authorization": "Bearer " + token},
 	})
+}
+
+func (c *DelegationChain) checkDestination(path string, opts []DelegatedRequestOption) error {
+	var options delegatedRequest
+	for _, opt := range opts {
+		opt(&options)
+	}
+	return c.agentClient.http.checkTokenDestination(path, options.allowedOrigins)
 }
 
 // ── Step 4: nested delegation ─────────────────────────────────────────
@@ -634,11 +676,19 @@ func (c *DelegationChain) ensureUserToken(ctx context.Context, sessionID string)
 		refreshed.refreshToken = user.refreshToken // not rotated
 	}
 
+	refreshed.grant = user.grant
+
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch current := c.userTokens[sessionID]; {
+	case current == nil || current.grant != user.grant:
+		return nil, sessionChanged(sessionID)
+	case current != user:
+		return current, nil // another call refreshed the same grant first
+	}
 	c.userTokens[sessionID] = refreshed
 	// The underlying user token changed, so the derived one is stale.
 	delete(c.delegatedTokens, sessionID)
-	c.mu.Unlock()
 	return refreshed, nil
 }
 

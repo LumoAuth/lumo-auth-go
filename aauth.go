@@ -588,7 +588,7 @@ type AAuthResourceMetadata struct {
 // DiscoverIssuer fetches the organization's AAuth issuer metadata.
 func (c *AAuthClient) DiscoverIssuer(ctx context.Context) (*AAuthIssuerMetadata, error) {
 	var metadata AAuthIssuerMetadata
-	if err := c.http.call(ctx, RouteAAuthIssuerMetadata, nil, &request{NoAuth: true}, &metadata); err != nil {
+	if err := c.http.call(ctx, RouteAAuthIssuerMetadata, nil, &request{NoAuth: true, MaxBody: maxMetadataBody}, &metadata); err != nil {
 		return nil, err
 	}
 	return &metadata, nil
@@ -597,7 +597,7 @@ func (c *AAuthClient) DiscoverIssuer(ctx context.Context) (*AAuthIssuerMetadata,
 // DiscoverAgents fetches metadata for the organization's active agents.
 func (c *AAuthClient) DiscoverAgents(ctx context.Context) ([]AAuthAgentMetadata, error) {
 	var raw json.RawMessage
-	if err := c.http.call(ctx, RouteAAuthAgentMetadata, nil, &request{NoAuth: true}, &raw); err != nil {
+	if err := c.http.call(ctx, RouteAAuthAgentMetadata, nil, &request{NoAuth: true, MaxBody: maxMetadataBody}, &raw); err != nil {
 		return nil, err
 	}
 
@@ -619,7 +619,7 @@ func (c *AAuthClient) DiscoverResource(ctx context.Context, resourceURL string) 
 	target := strings.TrimRight(resourceURL, "/") + "/.well-known/aauth-resource"
 
 	var raw json.RawMessage
-	if err := c.http.do(ctx, http.MethodGet, target, &request{NoAuth: true}, &raw); err != nil {
+	if err := c.http.do(ctx, http.MethodGet, target, &request{NoAuth: true, MaxBody: maxMetadataBody}, &raw); err != nil {
 		return nil, err
 	}
 
@@ -638,7 +638,7 @@ func (c *AAuthClient) DiscoverResource(ctx context.Context, resourceURL string) 
 // verify issued auth tokens.
 func (c *AAuthClient) JWKS(ctx context.Context) (*JWKS, error) {
 	var keys JWKS
-	if err := c.http.call(ctx, RouteAAuthJWKS, nil, &request{NoAuth: true}, &keys); err != nil {
+	if err := c.http.call(ctx, RouteAAuthJWKS, nil, &request{NoAuth: true, MaxBody: maxMetadataBody}, &keys); err != nil {
 		return nil, err
 	}
 	return &keys, nil

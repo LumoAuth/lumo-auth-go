@@ -1,10 +1,17 @@
 package lumoauth
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
+	"reflect"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -256,6 +263,29 @@ type RequestPermissionOptions struct {
 	PollTimeout time.Duration
 	// TaskID overrides the context's current task.
 	TaskID string
+
+	// AllowedDetails lists the permissions that CallWithEscalation may request
+	// when an API asks for one. The permission must be no broader than one
+	// entry: the same type, every item of a list (actions, locations) in the
+	// entry's list, and every other member equal to the entry's. The two must
+	// have the same members: a permission that leaves out a member of the
+	// entry, or has one that the entry does not name, is refused. No value is
+	// a wildcard. This is stricter than VerifyJITToken. Use AllowDetails for
+	// other rules, such as a largest amount. An empty list that is not nil
+	// allows nothing. RequestPermission does not use this field.
+	AllowedDetails []map[string]any
+	// AllowDetails decides instead of AllowedDetails: it gets the permission
+	// that the API asks for and the origin of the API (https://host), and
+	// returns whether to request it.
+	AllowDetails func(details map[string]any, origin string) bool
+
+	// AllowedOrigins lists the APIs, other than LumoAuth, that
+	// CallWithEscalation may send the agent's token to, for example
+	// "https://api.example.com". An entry is an exact origin without a path:
+	// https, or http on a loopback host. Write the list in your code, and
+	// never build it from the URL of the call. RequestPermission does not use
+	// this field.
+	AllowedOrigins []string
 }
 
 // RequestPermission asks for a Just-in-Time permission against the current
@@ -376,15 +406,52 @@ func (j *JITContext) Call(ctx context.Context, jitToken, method, url string, bod
 }
 
 // CallWithEscalation makes a request and, if the server answers 403 with an
-// Insufficient-Authorization-Details header, requests exactly the
-// permission that header names, obtains a JIT token, and retries once.
+// Insufficient-Authorization-Details header, requests the permission that
+// the header names, obtains a JIT token, and retries once.
 //
-// This is the auto-escalation path: the resource server states what it
-// needs, and the agent asks for that and nothing more. When the escalation
-// is not approved, the original 403 is returned unchanged.
+// The API that is called writes that header, and a low-risk request can be
+// approved without a person. So opts must say which permissions the agent may
+// request here, with AllowedDetails or AllowDetails. Without either, such a
+// 403 is a *ConfigError; a permission outside them is an *APIError that
+// matches ErrPermissionDenied. In both cases nothing is requested. A call
+// that needs no escalation works without AllowedDetails and AllowDetails.
 //
-// The caller owns the returned response and must close its body.
+// The first request carries the agent's token. It goes to LumoAuth, and to
+// the origins in opts.AllowedOrigins. A URL with another origin is a
+// *ValidationError, and nothing is sent.
+//
+//	response, err := jit.CallWithEscalation(ctx, http.MethodGet, reportURL, nil,
+//	    &lumoauth.RequestPermissionOptions{
+//	        AllowedOrigins: []string{"https://api.example.com"},
+//	        AllowedDetails: []map[string]any{
+//	            {"type": "file_access", "actions": []string{"read"}, "identifier": "report_q4.pdf"},
+//	        },
+//	    })
+//
+// When the escalation is not approved, the original 403 is returned
+// unchanged. The URL must be https, or http on a loopback host, and a
+// redirect is returned instead of followed.
+//
+// The caller owns the returned response and must close its body. With an
+// error the response is nil.
 func (j *JITContext) CallWithEscalation(ctx context.Context, method, url string, body any, opts *RequestPermissionOptions) (*http.Response, error) {
+	if opts == nil {
+		opts = &RequestPermissionOptions{}
+	}
+	if opts.AllowedDetails != nil && opts.AllowDetails != nil {
+		return nil, NewValidationError("set AllowedDetails or AllowDetails, not both")
+	}
+	target, _, err := j.client.http.requestTarget(url)
+	if err != nil {
+		return nil, err
+	}
+	origin, err := escalationOrigin(target)
+	if err != nil {
+		return nil, err
+	}
+	if err := j.client.http.checkTokenDestination(url, opts.AllowedOrigins); err != nil {
+		return nil, err
+	}
 	// One trace for the call, the permission request, its polls, the token
 	// request and the second call.
 	ctx = j.client.http.traceContext(ctx)
@@ -393,22 +460,14 @@ func (j *JITContext) CallWithEscalation(ctx context.Context, method, url string,
 		return nil, err
 	}
 
-	response, err := j.client.http.doRaw(ctx, method, url, &request{
-		JSON:    body,
-		Headers: map[string]string{"Authorization": "Bearer " + token},
-	})
+	response, err := j.escalationCall(ctx, token, method, url, body)
 	if err != nil {
 		return nil, err
 	}
-	if response.StatusCode != http.StatusForbidden {
-		return response, nil
-	}
-
 	header := response.Header.Get("Insufficient-Authorization-Details")
-	if header == "" {
+	if response.StatusCode != http.StatusForbidden || header == "" {
 		return response, nil
 	}
-
 	required, err := decodeAuthorizationDetails(header)
 	if err != nil {
 		// The server's hint is unusable; hand back the original 403
@@ -416,23 +475,150 @@ func (j *JITContext) CallWithEscalation(ctx context.Context, method, url string,
 		return response, nil
 	}
 
-	if opts == nil {
-		opts = &RequestPermissionOptions{Justification: "Required for user request"}
-	}
-	result, err := j.RequestPermission(ctx, required, opts)
+	jitToken, err := j.escalate(ctx, required, origin, opts)
 	if err != nil {
-		return response, err
+		response.Body.Close()
+		return nil, err
 	}
-	if !result.Approved() {
+	if jitToken == "" {
 		return response, nil // escalation refused — original 403 stands
 	}
-
-	jitToken, err := j.Token(ctx, result.RequestID)
-	if err != nil {
-		return response, err
-	}
 	response.Body.Close()
-	return j.Call(ctx, jitToken, method, url, body)
+	return j.escalationCall(ctx, jitToken, method, url, body)
+}
+
+// escalationOrigin is the origin of an address that CallWithEscalation may
+// send a token to.
+func escalationOrigin(target string) (string, error) {
+	parsed, err := url.Parse(target)
+	if err != nil || parsed.Host == "" {
+		return "", NewValidationError("the URL of CallWithEscalation is not valid")
+	}
+	if parsed.Scheme != "https" && (parsed.Scheme != "http" || !isLoopbackHost(parsed.Hostname())) {
+		return "", NewValidationError("CallWithEscalation sends tokens, so the URL must be https (http only on a loopback host)")
+	}
+	return parsed.Scheme + "://" + parsed.Host, nil
+}
+
+func (j *JITContext) escalationCall(ctx context.Context, token, method, url string, body any) (*http.Response, error) {
+	return j.client.http.doRaw(ctx, method, url, &request{
+		JSON:       body,
+		Headers:    map[string]string{"Authorization": "Bearer " + token},
+		NoRedirect: true,
+	})
+}
+
+// escalate requests the permission that the API at origin asked for, when
+// opts allow it. It returns "" when the request was not approved.
+func (j *JITContext) escalate(ctx context.Context, required map[string]any, origin string, opts *RequestPermissionOptions) (string, error) {
+	var allowed bool
+	requiredType, _ := required["type"].(string)
+	switch {
+	case opts.AllowDetails != nil:
+		allowed = requiredType != "" && opts.AllowDetails(required, origin)
+	case opts.AllowedDetails != nil:
+		allowed = requiredType != "" && slices.ContainsFunc(opts.AllowedDetails, func(entry map[string]any) bool {
+			return escalationWithin(entry, required)
+		})
+	default:
+		return "", configErrorf("the API at %s asks for a permission, and nothing says which ones the agent may request: "+
+			"set RequestPermissionOptions.AllowedDetails or AllowDetails", origin)
+	}
+	if !allowed {
+		return "", newAPIError(http.StatusForbidden, "", fmt.Sprintf(
+			"the API at %s asks for a permission that AllowedDetails or AllowDetails does not allow, so it was not requested", origin), nil)
+	}
+
+	permission := *opts
+	if permission.Justification == "" {
+		permission.Justification = "Requested by the API at " + origin
+	}
+	result, err := j.RequestPermission(ctx, required, &permission)
+	if err != nil || !result.Approved() {
+		return "", err
+	}
+	jitToken, err := j.Token(ctx, result.RequestID)
+	if err == nil && jitToken == "" {
+		err = NewValidationError("LumoAuth answered the approved permission request without a token")
+	}
+	return jitToken, err
+}
+
+// escalationWithin reports whether a requested permission is no broader than
+// one allowed entry. It is not the rule of detailCovers: there a member that
+// is left out asks for nothing, and here it would ask for everything.
+func escalationWithin(entry, requested map[string]any) bool {
+	// The entry in its JSON form, so that []string and int compare with what
+	// the header holds.
+	encoded, err := json.Marshal(entry)
+	if err != nil {
+		return false
+	}
+	var allowed map[string]any
+	if json.Unmarshal(encoded, &allowed) != nil || len(allowed) != len(requested) {
+		return false
+	}
+	for member, limit := range allowed {
+		value, present := requested[member]
+		if !present || value == nil {
+			return false
+		}
+		if member == "actions" || member == "locations" {
+			if _, isList := stringList(value); !isList {
+				return false
+			}
+		}
+		limits, isList := limit.([]any)
+		if !isList {
+			if !reflect.DeepEqual(value, limit) {
+				return false
+			}
+			continue
+		}
+		items, isList := value.([]any)
+		if !isList || len(items) == 0 {
+			return false
+		}
+		for _, item := range items {
+			if !slices.ContainsFunc(limits, func(l any) bool { return reflect.DeepEqual(item, l) }) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// checkMemberNames refuses JSON in which an object has two members whose
+// names are equal or differ only in upper and lower case. Readers disagree
+// about which of the two counts.
+func checkMemberNames(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	delim, isDelim := token.(json.Delim)
+	if !isDelim {
+		return nil
+	}
+	var names []string
+	for decoder.More() {
+		if delim == '{' {
+			token, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			name, _ := token.(string)
+			if slices.ContainsFunc(names, func(other string) bool { return strings.EqualFold(name, other) }) {
+				return errors.New("an object has the same member twice")
+			}
+			names = append(names, name)
+		}
+		if err := checkMemberNames(decoder); err != nil {
+			return err
+		}
+	}
+	_, err = decoder.Token() // the closing bracket
+	return err
 }
 
 // decodeAuthorizationDetails reads the base64-encoded RFC 9396 object a
@@ -449,6 +635,9 @@ func decodeAuthorizationDetails(header string) (map[string]any, error) {
 	if err := json.Unmarshal(decoded, &details); err != nil {
 		return nil, NewValidationError(
 			"could not decode Insufficient-Authorization-Details as JSON: " + err.Error())
+	}
+	if err := checkMemberNames(json.NewDecoder(bytes.NewReader(decoded))); err != nil {
+		return nil, NewValidationError("Insufficient-Authorization-Details is not usable: " + err.Error())
 	}
 	return details, nil
 }

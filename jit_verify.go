@@ -297,15 +297,18 @@ func detailsCovered(approved, required []map[string]any) bool {
 }
 
 func detailCovers(have, need map[string]any) bool {
-	needType, ok := need["type"].(string)
-	if !ok {
+	needType, _ := need["type"].(string)
+	if needType == "" {
 		return false
 	}
 	if haveType, _ := have["type"].(string); haveType != "*" && haveType != needType {
 		return false
 	}
 	for _, member := range []string{"actions", "locations"} {
-		needed, _ := stringList(need[member])
+		needed, wellFormed := stringList(need[member])
+		if need[member] != nil && !wellFormed {
+			return false // not a list of strings: nobody can say what it asks for
+		}
 		if len(needed) == 0 {
 			continue
 		}
@@ -314,7 +317,11 @@ func detailCovers(have, need map[string]any) bool {
 			return false
 		}
 	}
-	if identifier, _ := need["identifier"].(string); identifier != "" {
+	identifier, isString := need["identifier"].(string)
+	if need["identifier"] != nil && !isString {
+		return false
+	}
+	if identifier != "" {
 		approved, _ := have["identifier"].(string)
 		if approved != identifier && approved != "*" {
 			return false
@@ -324,7 +331,7 @@ func detailCovers(have, need map[string]any) bool {
 }
 
 // stringList reads a JSON list ([]any or []string) as strings, reporting
-// whether value is a list at all.
+// whether value is a list of strings at all.
 func stringList(value any) ([]string, bool) {
 	switch typed := value.(type) {
 	case []string:
@@ -332,7 +339,11 @@ func stringList(value any) ([]string, bool) {
 	case []any:
 		out := make([]string, 0, len(typed))
 		for _, item := range typed {
-			out = append(out, fmt.Sprint(item))
+			text, isString := item.(string)
+			if !isString {
+				return nil, false
+			}
+			out = append(out, text)
 		}
 		return out, true
 	default:

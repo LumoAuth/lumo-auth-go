@@ -297,7 +297,8 @@ func TestJITContextCallWithEscalation(t *testing.T) {
 		t.Fatalf("CreateTask: %v", err)
 	}
 
-	response, err := jit.CallWithEscalation(ctx, http.MethodGet, server.URL+"/protected", nil, nil)
+	response, err := jit.CallWithEscalation(ctx, http.MethodGet, server.URL+"/protected", nil,
+		&RequestPermissionOptions{AllowedDetails: []map[string]any{required}})
 	if err != nil {
 		t.Fatalf("CallWithEscalation: %v", err)
 	}
@@ -343,7 +344,7 @@ func TestJITContextEscalationRefusedKeepsThe403(t *testing.T) {
 	}
 
 	response, err := jit.CallWithEscalation(ctx, http.MethodGet, server.URL+"/protected", nil,
-		&RequestPermissionOptions{NoWait: true})
+		&RequestPermissionOptions{NoWait: true, AllowedDetails: []map[string]any{{"type": "wire_transfer"}}})
 	if err != nil {
 		t.Fatalf("CallWithEscalation: %v", err)
 	}

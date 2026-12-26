@@ -1091,8 +1091,11 @@ func (r *routedTransport) count(target string) int {
 // own fetches whatever ran before it.
 func resetAAuthIssuerCache() {
 	sharedAAuthIssuers.mu.Lock()
-	sharedAAuthIssuers.entries = map[string]aauthIssuerEntry{}
+	sharedAAuthIssuers.entries = nil
 	sharedAAuthIssuers.mu.Unlock()
+	sharedAAuthKeys.mu.Lock()
+	sharedAAuthKeys.entries = nil
+	sharedAAuthKeys.mu.Unlock()
 }
 
 // aauthTokenMinter signs AAuth auth tokens for one resource.

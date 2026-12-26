@@ -109,9 +109,85 @@ The next release is a major version. Each change has one migration line.
   reason goes to the default `log/slog` logger. An answer without an access token or without a
   user signs nobody in.
   Before: read the reason from the body of the answer. Now: read it from the log.
+- **`JITContext.CallWithEscalation` requests only the permissions that you allow.** It requested
+  every permission that the called API named. Now a 403 that asks for a permission is a
+  `ConfigError`, unless the options say what is allowed. The URL must be `https`, or `http` on a
+  loopback host, and a redirect is returned instead of followed. With an error the response is
+  `nil`.
+  Before: `jit.CallWithEscalation(ctx, method, url, body, nil)`. Now: pass
+  `&lumoauth.RequestPermissionOptions{AllowedDetails: ...}`, or the function `AllowDetails`.
+  An entry must name every member of the permission; a list limits the items, and any other
+  value must be equal. A call that needs no permission works without `AllowedDetails`.
+- **A token goes to another origin only when you list it.** `JITContext.CallWithEscalation`,
+  `DelegationChain.Do` and `DelegationChain.DoRaw` sent the agent's token or the delegated token
+  to any URL. Now the token goes to LumoAuth, and to the origins that you list. Another origin is
+  a `ValidationError`, and nothing is sent.
+  Before: `chain.Do(ctx, session, method, "https://api.example.com/x", body, &out)`. Now: add
+  `lumoauth.WithAllowedOrigins("https://api.example.com")` as the last argument, and set
+  `RequestPermissionOptions.AllowedOrigins` for `CallWithEscalation`.
+- **`VerifyProofOfPossession` accepts each signed request once, for 300 seconds.** It did not
+  check the age of the signature, the covered components or a repeated nonce. Now the signature
+  must cover what the SDK's signer covers, and a second check of the same request is refused.
+  Before: you could verify one request twice. Now: verify it once and keep the result. With
+  several processes, pass a shared `ReplayCache` to `VerifyProofOfPossessionWithOptions`.
+- **An empty access token is an error.** `WithAccessToken("")` and a token provider that
+  returned an empty token made the client use its API key. Now `New` returns a `ConfigError`,
+  and a request with an empty provided token is a `ValidationError` that sends nothing.
+  Before: an empty token meant "use the API key". Now: leave the option out for that.
+- **A credential with a line break or another control character is refused.** The error does not
+  show the value. API keys and access tokens must also be ASCII.
+  Before: the request failed later. Now: remove the line break, for example with
+  `strings.TrimSpace`.
+- **`MCPTransport` without `Resource` learns only the address that you called.** It accepted a
+  resource above that address. The metadata must also be on the server's own origin.
+  Before: a server that is registered with its origin worked without `Resource`. Now: set
+  `MCPTransportOptions.Resource` for such a server.
+- **Signing keys are cached for 10 minutes at most.** `NewAccessTokenKeyCache` and `NewJWKSCache`
+  accepted every `ttl`, and 0 meant one hour. A key that LumoAuth withdrew stayed in use for
+  that time.
+  Before: `NewJWKSCache(issuer, time.Hour, nil)` kept the keys for an hour. Now: no change is
+  needed; a longer `ttl` counts as 10 minutes.
+- **An RSA key must have 2048 to 8192 bits.** This holds for key sets, DPoP proofs and AAuth
+  keys. `JWK.PublicKey` returns a `ValidationError` for another size.
+  Before: every size was accepted. Now: replace a smaller key.
+- **An access token with a binding that the SDK cannot check is refused.** A `cnf` claim without
+  `jkt`, for example with a certificate thumbprint, was ignored.
+  Before: such a token passed as a bearer token. Now: use DPoP-bound tokens or plain ones.
+- **The HTTP client of `APIConfig` does not follow a redirect to another origin.** The generated
+  client gets the 3xx answer.
+  Before: `APIConfig(...).HTTPClient` was your own client. Now: it is a copy. Set the base URL
+  to the address that answers.
 
 ### Changes
 
+- **Security:** the generated OpenAPI client could send the API key and the request body to another
+  origin after a redirect. `APIConfig` now gives it an HTTP client that does not.
+- **Security:** with a server-side session store, the session gets a new ID at sign-in and the old
+  entry is deleted. A cookie from before the sign-in could belong to another person and was then
+  signed in too. The default cookie store was not affected.
+- **Security:** `DelegationChain` keeps no token for a session that was revoked, forgotten or given
+  to another person while LumoAuth answered. The call returns a `ConfigError`.
+- **Security:** `VerifyJITToken` refuses a requirement with a malformed `actions`, `locations` or
+  `identifier`. It read such a member as "nothing required".
+- **Security:** a path parameter that is `.` or `..` is a `ValidationError`, because it would
+  change the address of the request.
+- **Security:** a DPoP proof with a key other than the token's is refused before its signature is
+  computed.
+- **Security:** clients, options and answers that hold a secret, for example `WebConfig`,
+  `TokenResponse` and `Keypair`, print `[redacted]` in its place with `fmt` and `log/slog`. The
+  JSON form is unchanged.
+- **Security:** answers have a size limit: 1 MiB for key sets and metadata, 32 MiB for all others.
+  A larger one is a `ValidationError`.
+- **Fixed:** `WithSkipCertValidation` changed the `*http.Client` that you passed, and with it every
+  other use of that client. Now it works on a copy.
+- **Fixed:** `VerifyAuthToken` fetched the issuer's keys for each token. Now it keeps them for 10
+  minutes, and concurrent calls share one fetch. A failed fetch is not repeated for 30 seconds.
+  While fetches fail, the last keys work until one hour after they were read.
+- **New:** `CheckOptionsForUser(id)` and `CheckOptionsForAgent(id)` build the options of a
+  permission check and return an error for an empty ID. `Auth.UserInfoForToken` does the same for
+  a token. An ID of white space only is always a `ValidationError`.
+- **New:** `VerifyProofOfPossessionWithOptions` with `ProofOfPossessionOptions` (`MaxAge` and
+  `ReplayCache`).
 - **New: `WriteCheckError` and `WriteCallerCheckError`.** They answer a request when a check
   returned an error, so that an outage or a refused API key is not reported as the caller's own
   401 or 403. The README section "When LumoAuth gives no decision" lists the answers.

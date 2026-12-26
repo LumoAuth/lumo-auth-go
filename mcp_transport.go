@@ -38,7 +38,9 @@ type MCPTransportOptions struct {
 	// it, and the transport adds them only to requests for that origin and
 	// path (or a path below it). Empty means: learn it from the server's
 	// first 401 answer, through the protected resource metadata that its
-	// WWW-Authenticate header names (RFC 9728).
+	// WWW-Authenticate header names (RFC 9728). The learned resource must be
+	// the address that the client called. Set Resource when the server is
+	// registered with a shorter one, such as its origin.
 	Resource string
 	// Base sends the requests. Defaults to http.DefaultTransport.
 	Base http.RoundTripper
@@ -56,8 +58,8 @@ type MCPTransportOptions struct {
 //     again once with the server's nonce;
 //   - a 401 whose WWW-Authenticate names resource_metadata makes the
 //     transport read that document once: it learns the resource (when
-//     Resource is empty), checks that the resource is on the server's own
-//     origin and that the server trusts the agent's organization, and sends
+//     Resource is empty), checks that the resource is the address that
+//     the client called and that the server trusts the agent's organization, and sends
 //     the request again once with a new token.
 //
 // A request whose body cannot be read again (no GetBody) is not sent
@@ -257,6 +259,11 @@ func (t *MCPTransport) learnFromMetadata(req *http.Request, metadataURL string) 
 	if err := checkMetadataURL(metadataURL); err != nil {
 		return false, err
 	}
+	// The server's own metadata is on its own origin (RFC 9728). Another
+	// address would make this process read whatever the server names.
+	if parsed, err := url.Parse(metadataURL); err != nil || !sameURLOrigin(parsed, req.URL) {
+		return false, NewValidationError("the resource_metadata address is not on the origin of the MCP server")
+	}
 	metadata, err := t.fetchMetadata(req.Context(), metadataURL)
 	if err != nil {
 		return false, err
@@ -283,6 +290,13 @@ func (t *MCPTransport) learnFromMetadata(req *http.Request, metadataURL string) 
 		return false, validationErrorf("the MCP server does not name the agent's organization (%s) among its authorization servers", issuer)
 	}
 
+	if t.configured == "" && !sameResource(metadata.Resource, req.URL.String()) {
+		// The metadata names a resource above the called address. Several
+		// servers can share a host, so the server's word is not enough.
+		return false, validationErrorf("the MCP server's metadata names the resource %q, which covers more than the address that the client called: "+
+			"set MCPTransportOptions.Resource when this is the server's registered resource URI", metadata.Resource)
+	}
+
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.configured != "" {
@@ -307,7 +321,7 @@ func (t *MCPTransport) fetchMetadata(ctx context.Context, metadataURL string) (*
 		return nil, newNetworkError("could not read the MCP server's metadata: "+err.Error(), err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, err := readBody(resp.Body, maxMetadataBody)
 	if err != nil {
 		return nil, newNetworkError("could not read the MCP server's metadata: "+err.Error(), err)
 	}

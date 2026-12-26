@@ -49,9 +49,6 @@ type keyLookup func(ctx context.Context, kid string) (*JWK, error)
 // request.
 const unknownKidRefetchInterval = 30 * time.Second
 
-// unknownKidRefetchTimeout limits that refetch.
-const unknownKidRefetchTimeout = 10 * time.Second
-
 // orgKeyLookup finds keys in supplied, or else through cache, with one
 // refetch (throttled) for an unknown kid.
 func orgKeyLookup(supplied *JWKS, cache *AccessTokenKeyCache) keyLookup {
@@ -70,7 +67,7 @@ func orgKeyLookup(supplied *JWKS, cache *AccessTokenKeyCache) keyLookup {
 			return jwk, nil
 		}
 		// The organization may have rotated its keys since the last fetch.
-		if keys, err = cache.refetchForUnknownKid(); err != nil {
+		if keys, err = cache.refetchForUnknownKid(ctx); err != nil {
 			return nil, err
 		}
 		if jwk, found := keys.Find(kid); found {

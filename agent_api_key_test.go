@@ -147,7 +147,7 @@ func TestAgentAPIKeyNeverLeavesLumoAuth(t *testing.T) {
 		},
 		"APIConfig": func() error { _, err := agent.Client().APIConfig(ctx); return err },
 		"JIT.CallWithEscalation": func() error {
-			_, err := jit.CallWithEscalation(ctx, "GET", elsewhere.URL+"/data", nil, nil)
+			_, err := jit.CallWithEscalation(ctx, "GET", elsewhere.URL+"/data", nil, &RequestPermissionOptions{AllowedOrigins: []string{elsewhere.URL}})
 			return err
 		},
 		"JIT.DelegateOnBehalfOf": func() error { return jit.DelegateOnBehalfOf(ctx, "user.token") },

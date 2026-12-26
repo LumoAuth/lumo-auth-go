@@ -3,6 +3,7 @@ package lumoauth
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/url"
 )
 
@@ -187,9 +188,15 @@ func (c *RegisteredClient) UnmarshalJSON(data []byte) error {
 }
 
 // String never shows the client secret or the registration access token.
-func (c *RegisteredClient) String() string {
+func (c RegisteredClient) String() string {
 	return "RegisteredClient{ClientID: " + c.ClientID + ", ClientName: " + c.ClientName + "}"
 }
+
+// GoString keeps the credentials out of %#v.
+func (c RegisteredClient) GoString() string { return c.String() }
+
+// LogValue keeps the credentials out of log/slog output.
+func (c RegisteredClient) LogValue() slog.Value { return slog.StringValue(c.String()) }
 
 // RegisterClientOptions configures RegisterClient.
 type RegisterClientOptions struct {
