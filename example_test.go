@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"os"
 
-	lumoauth "github.com/lumoauth/lumo-auth-go/v2"
+	lumoauth "github.com/lumoauth/lumo-auth-go/v3"
 )
 
 // The general-purpose client: check a permission for the authenticated

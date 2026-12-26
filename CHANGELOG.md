@@ -8,6 +8,11 @@ Release notes of published versions are in [release-notes/](release-notes/).
 
 The next release is a major version. Each change has one migration line.
 
+- **The module path ends in `/v3`.** Go requires the major version in the import path, so
+  `go get -u` does not move a project from version 2 to version 3.
+  Before: `import lumoauth "github.com/lumoauth/lumo-auth-go/v2"`. Now: run
+  `go get github.com/lumoauth/lumo-auth-go/v3`, change `/v2` to `/v3` in every import, and run
+  `go mod tidy`.
 - **`Approvals.Require` returns no result with an error.** It returned the last result together
   with the error of a denial, a timeout or a request that was not delivered. Now the result is
   `nil` whenever the error is not `nil`, so a forgotten error check cannot use the token of a
