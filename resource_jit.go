@@ -71,17 +71,19 @@ func (r *JitResource) CompleteTask(ctx context.Context, taskID string) error {
 	return r.http.call(ctx, RouteJitCompleteTask, map[string]string{"taskId": taskID}, nil, nil)
 }
 
-// EvaluateTaskParams describes how a task ended.
+// EvaluateTaskParams holds two members that LumoAuth does not read.
 type EvaluateTaskParams struct {
-	// Result is TaskResultCompleted, TaskResultFailed, or
-	// TaskResultCancelled. Defaults to completed.
+	// Result has no effect: LumoAuth records no outcome.
 	Result string
-	// Notes are attached to the audit record.
+	// Notes have no effect: LumoAuth does not read them.
 	Notes string
 }
 
-// EvaluateTask closes a task with an outcome and audit notes — the record
-// a supervisor or orchestrator leaves behind.
+// EvaluateTask runs the risk evaluation of a task now. It is a reviewer
+// call: it needs a user access token with the jit:approve scope, never an
+// agent credential. LumoAuth suspends the task and revokes its tokens when a
+// risk rule applies, and answers the action: "continue", "suspended" or
+// "none". The call does not close the task; see CompleteTask.
 func (r *JitResource) EvaluateTask(ctx context.Context, taskID string, params EvaluateTaskParams) (map[string]any, error) {
 	if taskID == "" {
 		return nil, NewValidationError("a task ID is required")

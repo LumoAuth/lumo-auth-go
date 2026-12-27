@@ -232,8 +232,10 @@ func (j *JITContext) CompleteTask(ctx context.Context) error {
 // Close is CompleteTask under the name defer expects.
 func (j *JITContext) Close(ctx context.Context) error { return j.CompleteTask(ctx) }
 
-// EvaluateTask closes a task with an outcome and audit notes. It defaults
-// to the current task.
+// EvaluateTask runs the risk evaluation of a task, by default the current
+// one; see JitResource.EvaluateTask. LumoAuth accepts it only from a user
+// with the jit:approve scope. The context of an *Agent gets a 401: call it on
+// a client that holds the reviewer's token.
 func (j *JITContext) EvaluateTask(ctx context.Context, taskID string, params EvaluateTaskParams) (map[string]any, error) {
 	if taskID == "" {
 		taskID = j.taskID
@@ -386,7 +388,10 @@ func (j *JITContext) Redeem(ctx context.Context, params RedeemGrantParams) (*Jit
 	return j.resource.Redeem(ctx, params)
 }
 
-// PendingRequests lists the requests awaiting human approval.
+// PendingRequests lists the requests awaiting human approval. LumoAuth
+// accepts it only from a user with the jit:approve scope. The context of an
+// *Agent gets a 401: call JitResource.Pending on a client that holds the
+// reviewer's token.
 func (j *JITContext) PendingRequests(ctx context.Context) ([]JitRequest, error) {
 	return j.resource.Pending(ctx)
 }

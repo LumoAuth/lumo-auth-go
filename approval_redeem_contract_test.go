@@ -229,6 +229,20 @@ func TestApprovalStatusUsesAndWait(t *testing.T) {
 	}
 }
 
+// The wait lasts longer than the request stays open, so an answer in the last
+// second is read.
+func TestTheDefaultApprovalWaitOutlastsTheRequest(t *testing.T) {
+	if DefaultApprovalTimeout != 125*time.Second {
+		t.Errorf("DefaultApprovalTimeout = %s", DefaultApprovalTimeout)
+	}
+	// LumoAuth raises a value below 60 to 60.
+	for expiresIn, want := range map[int]time.Duration{30: 65 * time.Second, 300: 305 * time.Second} {
+		if got := approvalWaitFor(expiresIn); got != want {
+			t.Errorf("approvalWaitFor(%d) = %s, want %s", expiresIn, got, want)
+		}
+	}
+}
+
 type approvalRedeemCase struct {
 	Name    string         `json:"name"`
 	Token   string         `json:"token"`

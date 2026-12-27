@@ -4,6 +4,19 @@ Release notes of published versions are in [release-notes/](release-notes/).
 
 ## Unreleased
 
+### Changes since v3.0.0
+
+The sections after this one are part of v3.0.0.
+
+- **Approvals: the default wait lasts longer than the request stays open.** This holds for `Approvals.Require`, `RequestAndWait`
+  and `Wait`, and for `DefaultApprovalTimeout`. The wait is
+  now the `expires_in` of the request plus 5 seconds, and 125 seconds without one. Without
+  `expires_in` it was 90 seconds, so an approval in the last 30 seconds of a default request was never read. A time
+  that you set yourself does not change.
+- **JIT, documentation:** the calls that list pending requests and evaluate a task are calls of a
+  reviewer. LumoAuth answers `401` to the credential of an agent. The evaluation does not close
+  the task, and LumoAuth does not read `result` and `notes`.
+
 ### Breaking changes
 
 The next release is a major version. Each change has one migration line.

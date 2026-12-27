@@ -8,11 +8,17 @@ import (
 	"time"
 )
 
-// Defaults for approval polling. The server's push-approval request TTL is
-// 120s, so the default deadline sits just inside it.
+// Defaults for approval polling. A request without ExpiresIn stays open for
+// 120 seconds. The default wait is a little longer, so that an answer in the
+// last second, or the expiry, is still read.
 const (
 	DefaultApprovalPollInterval = 1500 * time.Millisecond
-	DefaultApprovalTimeout      = 90 * time.Second
+	DefaultApprovalTimeout      = 120*time.Second + approvalExpiryMargin
+
+	approvalExpiryMargin = 5 * time.Second
+	// minApprovalExpiresIn is the shortest life of a request, in seconds.
+	// LumoAuth raises a smaller ExpiresIn to it.
+	minApprovalExpiresIn = 60
 )
 
 // ApprovalsResource covers push-approval-for-agent-actions.
@@ -49,7 +55,8 @@ type ApprovalParams struct {
 	AuthorizationDetails any
 	// ExpiresIn is how long the request stays open, in whole seconds. Zero
 	// leaves LumoAuth's default (120 seconds). Require and RequestAndWait
-	// then wait for that long, unless WaitOptions.Timeout says otherwise.
+	// then wait for that long (at least 60 seconds) and 5 seconds more, unless
+	// WaitOptions.Timeout says otherwise.
 	ExpiresIn int
 	// Call is the one call that the approval is for: the name of the tool or
 	// action and its arguments. The SDK computes the digest of the call
@@ -65,7 +72,8 @@ type WaitOptions struct {
 	// PollInterval is the delay between status polls.
 	// Defaults to DefaultApprovalPollInterval.
 	PollInterval time.Duration
-	// Timeout bounds the wait. Defaults to DefaultApprovalTimeout.
+	// Timeout bounds the wait. Defaults to DefaultApprovalTimeout, or to
+	// ApprovalParams.ExpiresIn and 5 seconds more when that is set.
 	Timeout time.Duration
 	// NoRedeem stops Require from redeeming a use of the approval before it
 	// returns. Set it for an approval with max_uses above 1, and for code
@@ -374,7 +382,7 @@ func (r *ApprovalsResource) requestAndWait(ctx context.Context, params ApprovalP
 	if params.ExpiresIn > 0 && (opts == nil || opts.Timeout <= 0) {
 		// The caller asked for a longer or shorter life of the request: the
 		// wait follows it.
-		wait := WaitOptions{Timeout: time.Duration(params.ExpiresIn) * time.Second}
+		wait := WaitOptions{Timeout: approvalWaitFor(params.ExpiresIn)}
 		if opts != nil {
 			wait.PollInterval = opts.PollInterval
 		}
@@ -385,6 +393,12 @@ func (r *ApprovalsResource) requestAndWait(ctx context.Context, params ApprovalP
 		return nil, err
 	}
 	return result, nil
+}
+
+// approvalWaitFor is the wait for a request that stays open for this many
+// seconds, when the caller names no timeout.
+func approvalWaitFor(expiresIn int) time.Duration {
+	return time.Duration(max(expiresIn, minApprovalExpiresIn))*time.Second + approvalExpiryMargin
 }
 
 // approvalFacts is what an approval request states about the action: the

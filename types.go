@@ -560,7 +560,7 @@ const (
 	JitStatusDenied   = "denied"
 )
 
-// Task outcomes accepted by JitResource.EvaluateTask.
+// Values for EvaluateTaskParams.Result, which LumoAuth does not read.
 const (
 	TaskResultCompleted = "completed"
 	TaskResultFailed    = "failed"

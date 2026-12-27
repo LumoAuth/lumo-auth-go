@@ -1530,9 +1530,10 @@ case err != nil:
 ```
 
 The impact levels are `ImpactLow`, `ImpactMedium` (the default), `ImpactHigh` and
-`ImpactCritical`. `Require` polls every 1.5 seconds for up to 90 seconds. Change this with
+`ImpactCritical`. `Require` polls every 1.5 seconds for up to 125 seconds. Change this with
 `&lumoauth.WaitOptions{PollInterval: ..., Timeout: ...}`. `ExpiresIn` sets the life of the
-request in seconds (LumoAuth's default is 120), and `Require` then waits for that long.
+request in seconds (LumoAuth's default is 120), and `Require` then waits for that long and
+5 seconds more, so that it reads an answer of the last second.
 
 After the approval, `Require` redeems one use of it with one more request, and returns only
 when LumoAuth counted that use. An approval with one use therefore runs the action once, also
@@ -3348,7 +3349,8 @@ All of them need an agent credential. Portal test tokens are refused.
 
 | Method | What it does | Needs |
 | --- | --- | --- |
-| `CreateTask`, `CompleteTask`, `EvaluateTask` | Manage a task. `CreateTaskParams.ParentTaskID` makes the task a step of an open task | agent credential |
+| `EvaluateTask(ctx, taskID, params)` | Runs the risk evaluation of a task now, and does not close it | user token with `jit:approve` |
+| `CreateTask`, `CompleteTask` | Manage a task. `CreateTaskParams.ParentTaskID` makes the task a step of an open task | agent credential |
 | `Request(ctx, params)`, `Status`, `Token` | Request a permission, read it, get its token. The token answer holds `GrantID` and `MaxUses` | agent credential |
 | `Redeem(ctx, params)`, `JITContext.Redeem` | Count one use of a grant right before the action. It returns a result only for a confirmed redemption, and it is never repeated | the JIT token in `params.Token`, or an agent credential with `params.GrantID` |
 | `Pending(ctx)` | Requests that are pending review by a person | user token with `jit:approve` |

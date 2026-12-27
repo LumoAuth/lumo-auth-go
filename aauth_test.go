@@ -104,6 +104,16 @@ func TestSignRequestCoversQueryOnlyWhenPresent(t *testing.T) {
 		t.Error("@query must not be covered when the URI has no query string")
 	}
 
+	// with_query of the contract vector.
+	vector, err := SignRequest(vectorPrivateKeyPEM, "POST", vectorURL+"?limit=10&q=a%20b",
+		SignOptions{Body: []byte(vectorBody), Created: vectorCreated, Nonce: vectorNonce})
+	if err != nil {
+		t.Fatalf("SignRequest: %v", err)
+	}
+	if want := "sig1=:fXZ6oOaqTCxuq9AEQHRXpEdxX8MYdvKkT68rBVLs444xbsaR4SsomYDV4rDynDzZLdkmUB2l2-AAzL-52gqJDA:"; vector["Signature"] != want {
+		t.Errorf("Signature = %s, want %s", vector["Signature"], want)
+	}
+
 	withQuery, err := SignRequest(vectorPrivateKeyPEM, "GET", "https://api.example.com/data?a=1&b=2",
 		SignOptions{Created: vectorCreated, Nonce: vectorNonce})
 	if err != nil {
